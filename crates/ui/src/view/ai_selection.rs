@@ -4273,6 +4273,10 @@ mod tests {
         wait_for_service(&handle, "the probe operation", |snapshot| {
             snapshot.busy.is_none()
         });
+        // Only the selection side was attached here, but detach both so the
+        // view never outlives the service connection.
+        view.update(vcx, |view, cx| view.attach_ai_service(None, cx));
+        view.update(vcx, |view, _| view.ai_settings.detach_for_test());
         drop(handle);
         drop(service);
         let _ = std::fs::remove_dir_all(root);
@@ -4436,6 +4440,11 @@ mod tests {
             view.attach_ai_service(Some(handle_b.clone()), cx)
         });
         assert_completion_enables_send_without_reopening(vcx, &view, &notifications, &handle_b);
+
+        // Disconnect before returning: a view still subscribed to a live
+        // service keeps the harness from ever finishing its drain.
+        view.update(vcx, |view, cx| view.attach_ai_service(None, cx));
+        view.update(vcx, |view, _| view.ai_settings.detach_for_test());
 
         drop(handle_a);
         drop(service_a);

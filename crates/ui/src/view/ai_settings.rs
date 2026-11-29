@@ -3867,6 +3867,15 @@ impl AiSettingsPage {
     pub(super) fn force_dirty_for_test(&mut self) {
         self.forced_dirty_for_test = true;
     }
+
+    /// Drops the snapshot subscription task and the service handle. `attach`
+    /// with `None` keeps a previous subscription alive, and a live
+    /// subscription polls forever, so a test that attached a real service must
+    /// call this before it returns or the harness never finishes draining.
+    pub(super) fn detach_for_test(&mut self) {
+        self.subscription = None;
+        self.service = None;
+    }
 }
 
 #[cfg(test)]
