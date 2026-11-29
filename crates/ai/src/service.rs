@@ -344,6 +344,12 @@ impl NetworkSnapshot {
 }
 
 impl AiServiceHandle {
+    /// Whether both handles are bound to the same running service. Operation
+    /// ids are numbered per service, so they are only comparable within one.
+    pub fn is_same_service(&self, other: &AiServiceHandle) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     pub fn snapshot(&self) -> AiSnapshot {
         self.shared.snapshot.lock().unwrap().clone()
     }

@@ -198,6 +198,17 @@ pub(super) struct AiSelectionState {
 
 impl AiSelectionState {
     pub(super) fn attach(&mut self, service: Option<AiServiceHandle>) {
+        // Operation ids are numbered per service, so the marker of a previous
+        // service must not be matched against the new one. Re-attaching the
+        // same service keeps it; the popup and its input are left untouched.
+        let same_service = match (&self.service, &service) {
+            (Some(current), Some(next)) => current.is_same_service(next),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_service {
+            self.prepare_operation = None;
+        }
         self.service = service;
     }
 
@@ -502,7 +513,11 @@ fn text_transform_status_line(
                 )
             }
         };
-        // A probe that did not finish does not forbid an explicit send.
+        // A preparation that stopped does not forbid an explicit send, but
+        // its reason is still shown.
+        if let Some(message) = stopped_preparation_note(snapshot) {
+            return format!("{line}（{message}）");
+        }
         return match probe_failure_reason(snapshot, prepare_operation) {
             Some(reason) => format!("{line}（事前の接続確認: {reason}）"),
             None => line,
@@ -541,6 +556,24 @@ fn text_transform_status_line(
     }
 }
 
+const MODEL_LIST_FAILED_MESSAGE: &str =
+    "モデル一覧を取得できませんでした。設定 → AI接続で再試行してください。";
+const SAVED_MODEL_MISSING_MESSAGE: &str =
+    "保存済みのモデルが一覧にありません。設定 → AI接続でモデルを選択してください。";
+
+/// The reason a stopped preparation is shown next to a sendable connection.
+fn stopped_preparation_note(snapshot: &AiSnapshot) -> Option<&'static str> {
+    match snapshot.preparation {
+        PreparationStatus::Stopped(PreparationFailure::ModelListFailed) => {
+            Some(MODEL_LIST_FAILED_MESSAGE)
+        }
+        PreparationStatus::Stopped(PreparationFailure::SavedModelMissing) => {
+            Some(SAVED_MODEL_MISSING_MESSAGE)
+        }
+        _ => None,
+    }
+}
+
 fn chatgpt_not_ready_status_line(
     snapshot: &AiSnapshot,
     prepare_operation: Option<OperationId>,
@@ -563,16 +596,11 @@ fn chatgpt_not_ready_status_line(
         );
     }
     let message = match stopped? {
-        PreparationFailure::ModelListFailed => {
-            "モデル一覧を取得できませんでした。設定 → AI接続で再試行してください。".to_owned()
-        }
+        PreparationFailure::ModelListFailed => MODEL_LIST_FAILED_MESSAGE.to_owned(),
         PreparationFailure::NoModelCandidates => {
             "利用できるモデルがありません。設定 → AI接続で状態を確認してください。".to_owned()
         }
-        PreparationFailure::SavedModelMissing => {
-            "保存済みのモデルが一覧にありません。設定 → AI接続でモデルを選択してください。"
-                .to_owned()
-        }
+        PreparationFailure::SavedModelMissing => SAVED_MODEL_MISSING_MESSAGE.to_owned(),
         PreparationFailure::ModelSaveFailed => {
             "モデルを保存できませんでした。設定 → AI接続で再試行してください。".to_owned()
         }
@@ -2219,6 +2247,67 @@ mod tests {
         assert!(text_transform_connection_ready(&snapshot));
         snapshot.runtime_isolated = true;
         assert!(!text_transform_connection_ready(&snapshot));
+    }
+
+    #[test]
+    fn sendable_connection_still_shows_why_the_preparation_stopped() {
+        for (failure, expected) in [
+            (PreparationFailure::ModelListFailed, "モデル一覧を取得できませんでした"),
+            (PreparationFailure::SavedModelMissing, "保存済みのモデルが一覧にありません"),
+        ] {
+            let mut snapshot = owned_chatgpt_snapshot();
+            snapshot.settings.chatgpt.model_id = Some("model".to_owned());
+            snapshot.account = AccountState::SignedIn {
+                email: None,
+                plan_type: "plus".to_owned(),
+            };
+            snapshot.preparation = PreparationStatus::Stopped(failure);
+            assert!(text_transform_connection_ready(&snapshot));
+            let line = text_transform_status_line(Some(&snapshot), None);
+            assert!(line.contains("ChatGPT / model に送信します"), "{line}");
+            assert!(line.contains(expected), "{line}");
+            assert!(line.contains("設定 → AI接続"), "{line}");
+        }
+
+        // A preparation that finished normally keeps the plain line.
+        let mut snapshot = owned_chatgpt_snapshot();
+        snapshot.settings.chatgpt.model_id = Some("model".to_owned());
+        snapshot.account = AccountState::SignedIn {
+            email: None,
+            plan_type: "plus".to_owned(),
+        };
+        assert_eq!(
+            text_transform_status_line(Some(&snapshot), None),
+            "ChatGPT / model に送信します"
+        );
+    }
+
+    #[gpui::test]
+    fn attaching_another_service_clears_the_previous_preparation_marker(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (service_a, root_a) = spawn_custom_service("attach-swap-a");
+        let (service_b, root_b) = spawn_custom_service("attach-swap-b");
+        let handle_a = service_a.handle();
+        let handle_b = service_b.handle();
+        let (view, vcx) = view_with_selection(cx, "abcdef\n", 3);
+
+        view.update(vcx, |view, _| {
+            view.ai_selection.attach(Some(handle_a.clone()));
+            view.ai_selection.prepare_operation = Some(OperationId(1));
+            // Re-attaching the same service keeps the marker.
+            view.ai_selection.attach(Some(handle_a.clone()));
+            assert_eq!(view.ai_selection.prepare_operation, Some(OperationId(1)));
+            // Another service's operation 1 is not this popup's preparation.
+            view.ai_selection.attach(Some(handle_b.clone()));
+            assert_eq!(view.ai_selection.prepare_operation, None);
+        });
+
+        view.update(vcx, |view, _| view.ai_selection.attach(None));
+        drop((handle_a, handle_b));
+        drop((service_a, service_b));
+        let _ = std::fs::remove_dir_all(root_a);
+        let _ = std::fs::remove_dir_all(root_b);
     }
 
     #[gpui::test]
