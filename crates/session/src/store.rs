@@ -270,7 +270,7 @@ impl Default for Settings {
             drying_ink_soak: true,
             drying_ink_speed: DryingInkSpeed::default(),
             drying_ink_strength: DryingInkStrength::default(),
-            paper_texture: false,
+            paper_texture: true,
             paper_texture_strength: PaperTextureStrength::default(),
             whisparrot_link: false,
             voice_composition: false,
@@ -1581,12 +1581,12 @@ mod tests {
     }
 
     #[test]
-    fn paper_texture_defaults_off_and_round_trips() {
+    fn paper_texture_defaults_on_and_round_trips() {
         let defaults = Settings::default();
-        assert!(!defaults.paper_texture);
+        assert!(defaults.paper_texture);
         assert_eq!(defaults.paper_texture_strength, PaperTextureStrength::Standard);
         let missing = load_after_writing("autosave=false\n");
-        assert!(!missing.paper_texture);
+        assert!(missing.paper_texture);
         assert_eq!(missing.paper_texture_strength, PaperTextureStrength::Standard);
         for value in ["", "yes", "1", "False"] {
             let loaded = load_after_writing(&format!(

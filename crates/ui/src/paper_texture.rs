@@ -41,17 +41,17 @@ pub(crate) struct Budget {
 }
 
 pub(crate) const LIGHT_BUDGET: Budget = Budget {
-    min: -0.020,
-    max: 0.006,
-    rms: 0.006,
-    hf: 0.004,
+    min: -0.022,
+    max: 0.016,
+    rms: 0.008,
+    hf: 0.005,
 };
 
 pub(crate) const DARK_BUDGET: Budget = Budget {
-    min: -0.018,
-    max: 0.008,
-    rms: 0.006,
-    hf: 0.003,
+    min: -0.028,
+    max: 0.010,
+    rms: 0.008,
+    hf: 0.0045,
 };
 
 /// Target amplitude of each layer at the standard strength.
@@ -65,15 +65,15 @@ struct Recipe {
 }
 
 const LIGHT_RECIPE: Recipe = Recipe {
-    mottling_rms: 0.0014,
-    fiber_hf: 0.0013,
-    grain_hf: 0.0010,
+    mottling_rms: 0.0028,
+    fiber_hf: 0.0022,
+    grain_hf: 0.0018,
 };
 
 const DARK_RECIPE: Recipe = Recipe {
-    mottling_rms: 0.0025,
+    mottling_rms: 0.0050,
     fiber_hf: 0.0,
-    grain_hf: 0.0012,
+    grain_hf: 0.0022,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -710,14 +710,14 @@ mod tests {
 
     #[test]
     fn budget_values_match_the_specification() {
-        assert_eq!(LIGHT_BUDGET.min, -0.020);
-        assert_eq!(LIGHT_BUDGET.max, 0.006);
-        assert_eq!(LIGHT_BUDGET.rms, 0.006);
-        assert_eq!(LIGHT_BUDGET.hf, 0.004);
-        assert_eq!(DARK_BUDGET.min, -0.018);
-        assert_eq!(DARK_BUDGET.max, 0.008);
-        assert_eq!(DARK_BUDGET.rms, 0.006);
-        assert_eq!(DARK_BUDGET.hf, 0.003);
+        assert_eq!(LIGHT_BUDGET.min, -0.022);
+        assert_eq!(LIGHT_BUDGET.max, 0.016);
+        assert_eq!(LIGHT_BUDGET.rms, 0.008);
+        assert_eq!(LIGHT_BUDGET.hf, 0.005);
+        assert_eq!(DARK_BUDGET.min, -0.028);
+        assert_eq!(DARK_BUDGET.max, 0.010);
+        assert_eq!(DARK_BUDGET.rms, 0.008);
+        assert_eq!(DARK_BUDGET.hf, 0.0045);
     }
 
     #[test]
