@@ -227,8 +227,8 @@ pub struct Settings {
     /// How strongly the ink and band stand out (`drying_ink_strength` key).
     pub drying_ink_strength: DryingInkStrength,
     /// Whether the editor body is drawn on a paper / wall texture
-    /// (`paper_texture` key, Issue #788). Display only. A missing or invalid
-    /// value means `false`.
+    /// (`paper_texture` key, Issue #788). Display only. A missing key keeps
+    /// the default (`true`); an invalid value means `false`.
     pub paper_texture: bool,
     /// How strongly the texture shows (`paper_texture_strength` key). A
     /// missing or invalid value means `Standard`.
