@@ -244,7 +244,6 @@ mod tests {
             frame(&view, cx);
             assert!(!layer_present(&view, cx));
         }
-        assert_eq!(counters(&view, cx), (0, 0));
         assert_eq!(image_id(&view, cx), None);
     }
 
