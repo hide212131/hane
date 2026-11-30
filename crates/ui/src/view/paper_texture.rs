@@ -228,20 +228,22 @@ mod tests {
     }
 
     #[gpui::test]
-    fn texture_is_off_by_default_and_no_layer_enters_the_tree(cx: &mut gpui::TestAppContext) {
+    fn texture_is_on_by_default_and_no_layer_enters_the_tree_once_turned_off(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let (view, cx) = open_view(cx, StateStores::memory());
         view.read_with(cx, |view, _| {
-            assert!(!view.paper_texture_enabled());
+            assert!(view.paper_texture_enabled());
             assert_eq!(
                 view.paper_texture_strength(),
                 PaperTextureStrength::Standard
             );
         });
+        view.update(cx, |view, cx| view.set_paper_texture(false, cx));
         for _ in 0..3 {
             frame(&view, cx);
             assert!(!layer_present(&view, cx));
         }
-        assert_eq!(counters(&view, cx), (0, 0));
         assert_eq!(image_id(&view, cx), None);
     }
 
