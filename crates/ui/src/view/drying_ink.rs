@@ -157,6 +157,10 @@ impl EditorView {
             band_enabled: self.settings.drying_ink_band,
             soak_enabled: self.settings.drying_ink_soak,
             strength: self.settings.drying_ink_strength,
+            paper: self
+                .settings
+                .paper_texture
+                .then_some(self.settings.paper_texture_strength),
         }
     }
 

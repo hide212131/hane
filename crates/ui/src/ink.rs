@@ -10,11 +10,10 @@
     reason = "the band, boundary and tuning APIs are wired in phase P3"
 )]
 
-use crate::color::shift_lightness;
-#[cfg(test)]
-use crate::color::{from_oklab, to_oklab};
+use crate::color::{from_oklab, shift_lightness, to_oklab};
+use crate::paper_texture::dark_mean_chroma;
 use hane_document::{Revision, RevisionDelta, RopeBuffer, SourceRange, TextBuffer};
-use hane_session::{DryingInkStrength, SessionId};
+use hane_session::{DryingInkStrength, PaperTextureStrength, SessionId};
 use std::time::{Duration, Instant};
 
 /// Number of discrete wetness levels: 4 is the wettest, 0 is dry.
@@ -47,6 +46,9 @@ pub(crate) struct InkParams {
     pub(crate) soak_enabled: bool,
     /// The strength setting; the soak depth and the band's alpha cap follow it.
     pub(crate) strength: DryingInkStrength,
+    /// The paper texture strength when the texture is on (Issue #803); the
+    /// soak color follows the texture's mean chroma in dark themes.
+    pub(crate) paper: Option<PaperTextureStrength>,
 }
 
 impl Default for InkParams {
@@ -58,6 +60,7 @@ impl Default for InkParams {
             band_enabled: true,
             soak_enabled: true,
             strength: DryingInkStrength::Standard,
+            paper: None,
         }
     }
 }
@@ -561,6 +564,33 @@ pub(crate) fn soak_alpha(level: u8, band: f32, strength: DryingInkStrength, dark
 /// The soak color: the editor background moved `depth` darker, in both themes.
 pub(crate) fn soak_color(background: u32, depth: f32) -> u32 {
     shift_lightness(background, -f64::from(depth))
+}
+
+/// Chroma multiplier of the soak on a textured dark paper (Issue #803).
+pub(crate) const SOAK_SATURATION: f64 = 1.2;
+
+/// The soak color on a paper that may carry a texture. On a dark theme with the
+/// texture on, the soak takes the texture's mean chroma, saturated by
+/// `SOAK_SATURATION`, so wet ink does not bleach the chroma mottle. Everything
+/// else is `soak_color`.
+pub(crate) fn soak_color_on(
+    background: u32,
+    depth: f32,
+    dark: bool,
+    paper: Option<PaperTextureStrength>,
+) -> u32 {
+    match (dark, paper) {
+        (true, Some(strength)) => {
+            let [l, a, b] = to_oklab(background);
+            let [mean_a, mean_b] = dark_mean_chroma(strength);
+            from_oklab(
+                l - f64::from(depth),
+                (a + mean_a) * SOAK_SATURATION,
+                (b + mean_b) * SOAK_SATURATION,
+            )
+        }
+        _ => soak_color(background, depth),
+    }
 }
 
 #[cfg(test)]
@@ -1442,12 +1472,34 @@ mod tests {
     /// The tile pixel the soak is hardest on: the darkest one in a light theme,
     /// the brightest one in a dark theme.
     fn worst_texture_pixel(theme: &crate::theme::Theme, dark: bool) -> u32 {
-        let budget = if dark {
-            crate::paper_texture::DARK_BUDGET.max
+        if dark {
+            // The dithered dark tile can be a code brighter than its field, so
+            // the brightest pixel of the real tiles is used.
+            let mut worst = (f64::MIN, theme.editor_background);
+            for strength in [
+                hane_session::PaperTextureStrength::Weak,
+                hane_session::PaperTextureStrength::Standard,
+                hane_session::PaperTextureStrength::Strong,
+            ] {
+                let key = crate::paper_texture::TextureKey::new(true, strength, 1.0);
+                let tile = crate::paper_texture::generate_tile(&key, theme.editor_background);
+                for pixel in tile.bgra.as_chunks::<4>().0 {
+                    let rgb = (u32::from(pixel[2]) << 16)
+                        | (u32::from(pixel[1]) << 8)
+                        | u32::from(pixel[0]);
+                    let y = channel_luminance(rgb_channels(rgb));
+                    if y > worst.0 {
+                        worst = (y, rgb);
+                    }
+                }
+            }
+            worst.1
         } else {
-            crate::paper_texture::LIGHT_BUDGET.min
-        };
-        shift_lightness(theme.editor_background, f64::from(budget))
+            shift_lightness(
+                theme.editor_background,
+                f64::from(crate::paper_texture::LIGHT_BUDGET.min),
+            )
+        }
     }
 
     /// Alpha blending in sRGB channels, as the GPU does it.
@@ -1494,6 +1546,75 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn soak_on_textured_paper_keeps_contrast() {
+        const BAND_OPACITIES: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+        let theme = DARK_THEME;
+        let tokens = [
+            theme.foreground,
+            theme.quote_foreground,
+            theme.link_foreground,
+            theme.syntax_heading,
+            theme.syntax_heading_minor,
+            theme.syntax_code,
+            theme.syntax_structure,
+        ];
+        for paper in [
+            PaperTextureStrength::Weak,
+            PaperTextureStrength::Standard,
+            PaperTextureStrength::Strong,
+        ] {
+            let key = crate::paper_texture::TextureKey::new(true, paper, 1.0);
+            let tile = crate::paper_texture::generate_tile(&key, theme.editor_background);
+            let colors: std::collections::HashSet<u32> = tile
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| (u32::from(p[2]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[0]))
+                .collect();
+            for strength in STRENGTHS {
+                let depth = strength.soak_depth().1;
+                let soak = soak_color_on(theme.editor_background, depth, true, Some(paper));
+                for &texture in &colors {
+                    for level in 0..=WET_LEVELS {
+                        for band in BAND_OPACITIES {
+                            let alpha = soak_alpha(level, band, strength, true);
+                            let y = channel_luminance(blend(texture, soak, alpha));
+                            let label = format!(
+                                "{paper:?} {strength:?} on {texture:06x} level {level} band {band}"
+                            );
+                            assert!(y <= SOAK_DARK_CEILING_L.powi(3), "{label}: Y {y}");
+                            for token in tokens {
+                                let t = channel_luminance(rgb_channels(token));
+                                let contrast = (t.max(y) + 0.05) / (t.min(y) + 0.05);
+                                assert!(contrast >= 4.5, "{label}: {token:06x} contrast {contrast}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soak_color_on_matches_the_plain_soak_outside_a_textured_dark_theme() {
+        let paper = Some(PaperTextureStrength::Standard);
+        for (theme, dark) in [(DEFAULT_THEME, false), (DARK_THEME, true)] {
+            let background = theme.editor_background;
+            assert_eq!(
+                soak_color_on(background, 0.04, dark, None),
+                soak_color(background, 0.04)
+            );
+            if !dark {
+                assert_eq!(
+                    soak_color_on(background, 0.04, dark, paper),
+                    soak_color(background, 0.04)
+                );
             }
         }
     }

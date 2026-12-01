@@ -7,7 +7,7 @@
     reason = "line rendering keeps GPUI-facing arguments and run assembly together"
 )]
 
-use crate::ink::{InkFrame, band_color, ink_color, soak_alpha, soak_color};
+use crate::ink::{InkFrame, band_color, ink_color, soak_alpha, soak_color_on};
 use crate::input_mode::KeyboardInputMode;
 use crate::mermaid::DiagramPaint;
 use crate::ranges::partition;
@@ -1657,9 +1657,11 @@ pub(crate) fn row_element(
             patches = coalesce_soak_patches(patches);
         }
         let (light_depth, dark_depth) = ink.params.strength.soak_depth();
-        let color = soak_color(
+        let color = soak_color_on(
             theme.editor_background,
             if dark { dark_depth } else { light_depth },
+            dark,
+            ink.params.paper,
         );
         patches
             .iter()

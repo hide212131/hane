@@ -11,12 +11,13 @@
 //! amplitude stays inside a fixed budget (`LIGHT_BUDGET` / `DARK_BUDGET`) so
 //! that every foreground token keeps its WCAG contrast.
 
-use crate::color::shift_lightness;
+use crate::color::{oklab_to_srgb_f, shift_lightness, to_oklab};
 use gpui::{
     App, Bounds, Corners, Element, ElementId, GlobalElementId, IntoElement, LayoutId, Pixels,
     Position, RenderImage, Style, Window, point, px, relative,
 };
 use hane_session::PaperTextureStrength;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Logical edge length of one tile.
@@ -38,6 +39,9 @@ pub(crate) struct Budget {
     pub(crate) rms: f32,
     /// RMS of the part with a spatial period of 2px or less.
     pub(crate) hf: f32,
+    /// RMS of the part with a spatial period of roughly 16-64 logical px (see
+    /// `band_rms`). Light themes do not check it.
+    pub(crate) band: f32,
 }
 
 pub(crate) const LIGHT_BUDGET: Budget = Budget {
@@ -45,13 +49,17 @@ pub(crate) const LIGHT_BUDGET: Budget = Budget {
     max: 0.016,
     rms: 0.008,
     hf: 0.005,
+    band: f32::INFINITY,
 };
 
 pub(crate) const DARK_BUDGET: Budget = Budget {
     min: -0.028,
-    max: 0.010,
-    rms: 0.008,
+    max: 0.004,
+    // 帯域の目標に合わせた場の全体 RMS は強で 0.0133 ある。当初の平均 −0.003 という
+    // 見積もりが実測 −0.0075 とずれていたため、上限を 0.010 から 0.014 に改めた。
+    rms: 0.014,
     hf: 0.0045,
+    band: 0.0085,
 };
 
 /// Target amplitude of each layer at the standard strength.
@@ -70,11 +78,46 @@ const LIGHT_RECIPE: Recipe = Recipe {
     grain_hf: 0.0018,
 };
 
-const DARK_RECIPE: Recipe = Recipe {
-    mottling_rms: 0.0050,
-    fiber_hf: 0.0,
-    grain_hf: 0.0022,
-};
+/// Dark themes are shaded as a relief instead (Issue #803): the target band RMS
+/// of the field, the lowest shadow and the highest highlight at one strength.
+struct ShadingTarget {
+    band_rms: f32,
+    shadow: f32,
+    highlight: f32,
+}
+
+/// Indexed by weak / standard / strong. The shadow limits are the knee of the
+/// shadow side; they are kept above half the target so the band RMS is reachable
+/// while the highlights stay at +0.002.
+const DARK_SHADING: [ShadingTarget; 3] = [
+    ShadingTarget {
+        band_rms: 0.0045,
+        shadow: 0.014,
+        highlight: 0.002,
+    },
+    ShadingTarget {
+        band_rms: 0.0065,
+        // A wider knee also lowers the share of the mean offset in the total
+        // RMS, so the standard stays clearly below the strong in amplitude.
+        shadow: 0.022,
+        highlight: 0.002,
+    },
+    ShadingTarget {
+        band_rms: 0.0080,
+        // A wider knee keeps the strong relief out of the tanh plateau, where
+        // the shadows stick to the limit and the band energy drops.
+        shadow: 0.026,
+        highlight: 0.002,
+    },
+];
+
+fn dark_shading(strength: PaperTextureStrength) -> &'static ShadingTarget {
+    match strength {
+        PaperTextureStrength::Weak => &DARK_SHADING[0],
+        PaperTextureStrength::Standard => &DARK_SHADING[1],
+        PaperTextureStrength::Strong => &DARK_SHADING[2],
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TextureKind {
@@ -122,10 +165,6 @@ impl TextureKey {
             TextureKind::Paper if self.dark => SEED_DARK,
             TextureKind::Paper => SEED_LIGHT,
         }
-    }
-
-    fn recipe(&self) -> &'static Recipe {
-        if self.dark { &DARK_RECIPE } else { &LIGHT_RECIPE }
     }
 }
 
@@ -195,22 +234,255 @@ fn periodic_value_noise(n: usize, cycles: u32, seed: u64) -> Vec<f32> {
     out
 }
 
-/// Fine grain with a period of one to two pixels. Dark themes keep the bright
-/// side small: a bright dot on a dark wall reads as dust.
-fn grain(n: usize, seed: u64, dark: bool) -> Vec<f32> {
-    let white: Vec<f32> = (0..n * n)
+/// White noise in `[-1, 1)`.
+fn white_noise(n: usize, seed: u64) -> Vec<f32> {
+    (0..n * n)
         .map(|i| signed_unit(mix(seed.wrapping_add((i as u64 + 1).wrapping_mul(GOLDEN)))))
-        .collect();
+        .collect()
+}
+
+/// Fine grain with a period of one to two pixels.
+fn grain(n: usize, seed: u64) -> Vec<f32> {
+    let white = white_noise(n, seed);
     let mut out = Vec::with_capacity(n * n);
     for y in 0..n {
         let below = (y + 1) % n;
         for x in 0..n {
             let right = (x + 1) % n;
-            let v = (2.0 * white[y * n + x] + white[y * n + right] + white[below * n + x]) / 4.0;
-            out.push(if dark && v > 0.0 { v * 0.5 } else { v });
+            out.push((2.0 * white[y * n + x] + white[y * n + right] + white[below * n + x]) / 4.0);
         }
     }
     out
+}
+
+// --- Periodic filtering --------------------------------------------------
+
+/// Circular box blur of the rows with a window of `2 * radius + 1`.
+fn box_blur_rows(src: &[f32], n: usize, radius: usize) -> Vec<f32> {
+    let width = (2 * radius + 1) as f64;
+    let r = radius as isize;
+    let wrap = |i: isize| i.rem_euclid(n as isize) as usize;
+    let mut out = vec![0.0_f32; n * n];
+    for y in 0..n {
+        let row = &src[y * n..(y + 1) * n];
+        let mut sum: f64 = (-r..=r).map(|k| f64::from(row[wrap(k)])).sum();
+        for x in 0..n {
+            out[y * n + x] = (sum / width) as f32;
+            sum += f64::from(row[wrap(x as isize + r + 1)]) - f64::from(row[wrap(x as isize - r)]);
+        }
+    }
+    out
+}
+
+/// Circular box blur of the columns with a window of `2 * radius + 1`.
+fn box_blur_columns(src: &[f32], n: usize, radius: usize) -> Vec<f32> {
+    let width = (2 * radius + 1) as f64;
+    let r = radius as isize;
+    let wrap = |i: isize| i.rem_euclid(n as isize) as usize;
+    let mut sums = vec![0.0_f64; n];
+    for k in -r..=r {
+        let row = &src[wrap(k) * n..][..n];
+        for (sum, &value) in sums.iter_mut().zip(row) {
+            *sum += f64::from(value);
+        }
+    }
+    let mut out = Vec::with_capacity(n * n);
+    for y in 0..n {
+        out.extend(sums.iter().map(|&sum| (sum / width) as f32));
+        let add = &src[wrap(y as isize + r + 1) * n..][..n];
+        let sub = &src[wrap(y as isize - r) * n..][..n];
+        for ((sum, &a), &s) in sums.iter_mut().zip(add).zip(sub) {
+            *sum += f64::from(a) - f64::from(s);
+        }
+    }
+    out
+}
+
+/// Gaussian blur of `sigma` device px on the torus, approximated by three
+/// circular box blurs per axis. The window is odd, so nothing is shifted.
+fn periodic_blur(values: &[f32], n: usize, sigma: f32) -> Vec<f32> {
+    let width = ((4.0 * sigma * sigma + 1.0).sqrt().round() as usize) | 1;
+    let radius = width / 2;
+    let mut current = values.to_vec();
+    for _ in 0..3 {
+        current = box_blur_columns(&box_blur_rows(&current, n, radius), n, radius);
+    }
+    current
+}
+
+fn mean_and_std(values: &[f32]) -> (f32, f32) {
+    let count = values.len() as f64;
+    let mean = values.iter().map(|&v| f64::from(v)).sum::<f64>() / count;
+    let variance = values
+        .iter()
+        .map(|&v| (f64::from(v) - mean).powi(2))
+        .sum::<f64>()
+        / count;
+    (mean as f32, variance.sqrt() as f32)
+}
+
+/// Zero mean and unit standard deviation (all zeros for a flat field).
+fn normalized(values: &[f32]) -> Vec<f32> {
+    let (mean, std) = mean_and_std(values);
+    if std > 1e-12 {
+        values.iter().map(|&v| (v - mean) / std).collect()
+    } else {
+        vec![0.0; values.len()]
+    }
+}
+
+/// RMS of the band between `2.5 * scale` and `16 * scale` px (a difference of
+/// Gaussians; the mean drops out). With `scale` 1 this passes periods of about
+/// 16-64 px.
+fn band_rms(values: &[f32], n: usize, scale: f32) -> f32 {
+    let fine = periodic_blur(values, n, 2.5 * scale);
+    let coarse = periodic_blur(values, n, 16.0 * scale);
+    let sum: f64 = fine
+        .iter()
+        .zip(&coarse)
+        .map(|(a, b)| f64::from(a - b).powi(2))
+        .sum();
+    (sum / values.len() as f64).sqrt() as f32
+}
+
+// --- Dark relief ---------------------------------------------------------
+
+/// A height field whose slopes live at periods of about 24-64 px.
+fn height_field(n: usize, scale: f32, seed: u64) -> Vec<f32> {
+    let broad = normalized(&periodic_blur(&white_noise(n, seed ^ 0x5555), n, 8.0 * scale));
+    let fine = normalized(&periodic_blur(&white_noise(n, seed ^ 0x6666), n, 5.0 * scale));
+    broad
+        .iter()
+        .zip(&fine)
+        .map(|(a, b)| 0.6 * a + 0.4 * b)
+        .collect()
+}
+
+/// Shading of `height` lit from the upper left, plus darkened hollows. Zero
+/// mean and unit standard deviation.
+fn relief_shading(height: &[f32], n: usize, scale: f32) -> Vec<f32> {
+    let mut slope = Vec::with_capacity(n * n);
+    for y in 0..n {
+        let (up, down) = ((y + n - 1) % n, (y + 1) % n);
+        for x in 0..n {
+            let (left, right) = ((x + n - 1) % n, (x + 1) % n);
+            let along = height[y * n + right] - height[y * n + left] + height[down * n + x]
+                - height[up * n + x];
+            slope.push(along / (2.0 * std::f32::consts::SQRT_2));
+        }
+    }
+    let slope = normalized(&slope);
+    let local = periodic_blur(height, n, 16.0 * scale);
+    let detail: Vec<f32> = height.iter().zip(&local).map(|(h, l)| h - l).collect();
+    let spread = mean_and_std(&detail).1.max(1e-9);
+    let combined: Vec<f32> = slope
+        .iter()
+        .zip(&detail)
+        .map(|(s, d)| s + 0.35 * d.min(0.0) / spread)
+        .collect();
+    normalized(&combined)
+}
+
+/// Soft limits: the highlights saturate at `highlight`, the shadows at
+/// `shadow`.
+fn shape_relief(shade: &[f32], gain: f32, target: &ShadingTarget) -> Vec<f32> {
+    shade
+        .iter()
+        .map(|&s| {
+            if s >= 0.0 {
+                target.highlight * (gain * s / target.highlight).tanh()
+            } else {
+                -target.shadow * (gain * -s / target.shadow).tanh()
+            }
+        })
+        .collect()
+}
+
+/// The gain that brings the band RMS of the shaped relief to the target. The
+/// band is measured on the field that is actually stored (quantized and
+/// clamped to the budget), not on the ideal float field. When the target cannot
+/// be reached the largest gain is used.
+fn fit_gain(
+    shade: &[f32],
+    n: usize,
+    scale: f32,
+    target: &ShadingTarget,
+    budget: &Budget,
+) -> f32 {
+    let (mut low, mut high) = (0.0_f32, 64.0_f32);
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0;
+        let stored = dequantize(&quantize(&shape_relief(shade, mid, target), 1.0, budget));
+        let measured = band_rms(&stored, n, scale);
+        if measured < target.band_rms {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high
+}
+
+// --- Dark chroma mottle --------------------------------------------------
+
+/// The chroma field is stored in steps of 1/4096 per OKLab axis.
+const CHROMA_STEPS: f64 = 4096.0;
+/// Peak chroma difference of the mottle, per weak / standard / strong.
+const CHROMA_PEAK: [f64; 3] = [0.004, 0.007, 0.010];
+/// Hue of the mottle (earth tones) and how far it wanders, in degrees.
+const CHROMA_HUE_CENTER: f64 = 70.0;
+const CHROMA_HUE_SPREAD: f64 = 12.0;
+/// `E[cos(12° * clamp(z / 2, -1, 1))]` for a standard normal `z`: the hue
+/// wander lowers the mean pull along the center hue by about half a percent.
+const COS_SPREAD: f64 = 0.995;
+
+fn chroma_peak(strength: PaperTextureStrength) -> f64 {
+    match strength {
+        PaperTextureStrength::Weak => CHROMA_PEAK[0],
+        PaperTextureStrength::Standard => CHROMA_PEAK[1],
+        PaperTextureStrength::Strong => CHROMA_PEAK[2],
+    }
+}
+
+fn smoothstep(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Warm patches of extra chroma as `(da, db)` in 1/4096 OKLab units, with
+/// patches of about 150-400 px. The patch strength is `0..=peak`; the hue stays
+/// on the warm side. Periodic like every other field.
+fn chroma_field(n: usize, scale: f32, strength: PaperTextureStrength, seed: u64) -> Vec<(i8, i8)> {
+    let patches = normalized(&periodic_blur(
+        &white_noise(n, seed ^ 0x3a3a),
+        n,
+        48.0 * scale,
+    ));
+    let hues = normalized(&periodic_blur(
+        &white_noise(n, seed ^ 0x4b4b),
+        n,
+        64.0 * scale,
+    ));
+    let peak = chroma_peak(strength);
+    patches
+        .iter()
+        .zip(&hues)
+        .map(|(&z1, &z2)| {
+            let u = f64::from(smoothstep((0.5 + z1 / 4.0).clamp(0.0, 1.0)));
+            let magnitude = peak * u;
+            let wander = f64::from((z2 / 2.0).clamp(-1.0, 1.0));
+            let theta = (CHROMA_HUE_CENTER + CHROMA_HUE_SPREAD * wander).to_radians();
+            let step = |value: f64| (value * CHROMA_STEPS).round().clamp(-127.0, 127.0) as i8;
+            (step(magnitude * theta.cos()), step(magnitude * theta.sin()))
+        })
+        .collect()
+}
+
+/// The mean `(a, b)` shift of the chroma field of a dark tile, known without
+/// generating it: `peak * 0.5 * (cos 70°, sin 70°) * COS_SPREAD`.
+pub(crate) fn dark_mean_chroma(strength: PaperTextureStrength) -> [f64; 2] {
+    let theta = CHROMA_HUE_CENTER.to_radians();
+    let pull = chroma_peak(strength) * 0.5 * COS_SPREAD;
+    [pull * theta.cos(), pull * theta.sin()]
 }
 
 /// Short, slightly bent dark fibers (150-200 per tile). They wrap around the
@@ -325,9 +597,50 @@ fn gain_for(target: f32, measured: f32) -> f32 {
 /// The quantized lightness field (in 1/1024 steps) for `key`. Pure and
 /// deterministic: the same key always gives the same field.
 pub(crate) fn generate_delta(key: &TextureKey) -> Vec<i16> {
+    if key.dark {
+        generate_dark_delta(key)
+    } else {
+        generate_light_delta(key)
+    }
+}
+
+/// Dark themes: a shaded relief whose band RMS is fitted to the strength.
+fn generate_dark_delta(key: &TextureKey) -> Vec<i16> {
+    let n = key.tile_px();
+    let scale = key.scale();
+    let budget = key.budget();
+    let target = dark_shading(key.strength);
+
+    let height = height_field(n, scale, key.seed());
+    let shade = relief_shading(&height, n, scale);
+    let gain = fit_gain(&shade, n, scale, target, &budget);
+    let shaped = shape_relief(&shade, gain, target);
+
+    // Quantizing and clamping can leave the budget; shrink the whole relief
+    // until it fits.
+    let mut factor = 1.0_f32;
+    let mut delta = quantize(&shaped, factor, &budget);
+    for _ in 0..16 {
+        let field = dequantize(&delta);
+        let stats = field_stats(&field, n);
+        let band = band_rms(&field, n, scale);
+        let ratio = (budget.rms / stats.rms.max(1e-9))
+            .min(budget.hf / stats.hf.max(1e-9))
+            .min(budget.band / band.max(1e-9));
+        if ratio >= 1.0 {
+            break;
+        }
+        factor *= ratio * 0.97;
+        delta = quantize(&shaped, factor, &budget);
+    }
+    delta
+}
+
+/// Light themes: mottling, fibers and grain (unchanged by Issue #803).
+fn generate_light_delta(key: &TextureKey) -> Vec<i16> {
     let n = key.tile_px();
     let seed = key.seed();
-    let recipe = key.recipe();
+    let recipe = &LIGHT_RECIPE;
     let budget = key.budget();
 
     let low_a = periodic_value_noise(n, LOW_CYCLES[0], seed ^ 0x1111);
@@ -339,7 +652,7 @@ pub(crate) fn generate_delta(key: &TextureKey) -> Vec<i16> {
         .collect();
     let mottling_gain = gain_for(recipe.mottling_rms, field_stats(&mottling, n).rms);
 
-    let fine = grain(n, seed ^ 0x3333, key.dark);
+    let fine = grain(n, seed ^ 0x3333);
     let grain_gain = gain_for(recipe.grain_hf, field_stats(&fine, n).hf);
 
     let (fiber_layer, fiber_gain) = if recipe.fiber_hf > 0.0 {
@@ -385,6 +698,10 @@ pub(crate) fn generate_tile(key: &TextureKey, background: u32) -> TileData {
     let delta = generate_delta(key);
     let lowest = (budget.min * QUANT_STEPS).ceil() as i16;
     let highest = (budget.max * QUANT_STEPS).floor() as i16;
+    if key.dark {
+        let chroma = generate_chroma(key);
+        return dithered_tile(key, background, &delta, &chroma);
+    }
     // Only a few dozen distinct lightness steps exist, so each color is
     // converted once.
     let table: Vec<[u8; 4]> = (lowest..=highest)
@@ -406,6 +723,60 @@ pub(crate) fn generate_tile(key: &TextureKey, background: u32) -> TileData {
         size: key.tile_px(),
         bgra,
     }
+}
+
+/// The chroma mottle of a dark tile, as `(da, db)` in 1/4096 units.
+fn generate_chroma(key: &TextureKey) -> Vec<(i8, i8)> {
+    chroma_field(key.tile_px(), key.scale(), key.strength, key.seed())
+}
+
+/// Threshold field in `[-0.5, 0.5)` with a high-pass character, so rounding
+/// errors do not clump. Periodic for any `n`.
+fn blue_noise_thresholds(n: usize, seed: u64) -> Vec<f32> {
+    let white = white_noise(n, seed);
+    let blurred = periodic_blur(&white, n, 1.0);
+    let high: Vec<f32> = white.iter().zip(&blurred).map(|(w, b)| w - b).collect();
+    let mut order: Vec<usize> = (0..high.len()).collect();
+    order.sort_unstable_by(|&a, &b| high[a].total_cmp(&high[b]).then(a.cmp(&b)));
+    let count = high.len() as f32;
+    let mut thresholds = vec![0.0_f32; high.len()];
+    for (rank, &index) in order.iter().enumerate() {
+        thresholds[index] = (rank as f32 + 0.5) / count - 0.5;
+    }
+    thresholds
+}
+
+/// Encodes a dark tile. Instead of rounding each sRGB channel, the rounding is
+/// dithered with one threshold per pixel (shared by the three channels), so the
+/// result is within one code of the rounded color and the average over a
+/// neighborhood keeps the sub-code lightness of the field. `chroma` is the
+/// per-pixel `(da, db)` shift in 1/4096 units (all zero for no mottle).
+fn dithered_tile(
+    key: &TextureKey,
+    background: u32,
+    delta: &[i16],
+    chroma: &[(i8, i8)],
+) -> TileData {
+    let n = key.tile_px();
+    let thresholds = blue_noise_thresholds(n, key.seed() ^ 0x7777);
+    let [lightness, a, b] = to_oklab(background);
+    // Few distinct (lightness, chroma) triples exist, so each real-valued color
+    // is converted once.
+    let mut table: HashMap<(i16, i8, i8), [f64; 3]> = HashMap::new();
+    let mut bgra = Vec::with_capacity(delta.len() * 4);
+    for ((&step, &(da, db)), &threshold) in delta.iter().zip(chroma).zip(&thresholds) {
+        let code = *table.entry((step, da, db)).or_insert_with(|| {
+            let dl = f64::from(step) / f64::from(QUANT_STEPS);
+            oklab_to_srgb_f(
+                (lightness + dl).clamp(0.0, 1.0),
+                a + f64::from(da) / CHROMA_STEPS,
+                b + f64::from(db) / CHROMA_STEPS,
+            )
+        });
+        let encode = |value: f64| (value + 0.5 + f64::from(threshold)).floor().clamp(0.0, 255.0) as u8;
+        bgra.extend_from_slice(&[encode(code[2]), encode(code[1]), encode(code[0]), 0xff]);
+    }
+    TileData { size: n, bgra }
 }
 
 impl TileData {
@@ -698,6 +1069,8 @@ mod tests {
                 assert!(high <= budget.max, "{label}: max {high}");
                 assert!(stats.rms <= budget.rms, "{label}: rms {}", stats.rms);
                 assert!(stats.hf <= budget.hf, "{label}: hf {}", stats.hf);
+                let band = band_rms(&field, n, key.scale());
+                assert!(band <= budget.band, "{label}: band {band}");
                 assert!(stats.rms > 0.0004, "{label}: the texture vanished");
                 rms_by_strength.push(stats.rms);
             }
@@ -714,10 +1087,254 @@ mod tests {
         assert_eq!(LIGHT_BUDGET.max, 0.016);
         assert_eq!(LIGHT_BUDGET.rms, 0.008);
         assert_eq!(LIGHT_BUDGET.hf, 0.005);
+        assert_eq!(LIGHT_BUDGET.band, f32::INFINITY);
         assert_eq!(DARK_BUDGET.min, -0.028);
-        assert_eq!(DARK_BUDGET.max, 0.010);
-        assert_eq!(DARK_BUDGET.rms, 0.008);
+        assert_eq!(DARK_BUDGET.max, 0.004);
+        assert_eq!(DARK_BUDGET.rms, 0.014);
         assert_eq!(DARK_BUDGET.hf, 0.0045);
+        assert_eq!(DARK_BUDGET.band, 0.0085);
+    }
+
+    fn dark_field(strength: PaperTextureStrength) -> Vec<f32> {
+        dequantize(&generate_delta(&key(true, strength)))
+    }
+
+    fn dark_band(strength: PaperTextureStrength) -> f32 {
+        let key = key(true, strength);
+        band_rms(&dark_field(strength), key.tile_px(), key.scale())
+    }
+
+    #[test]
+    fn dark_band_rms_matches_the_targets() {
+        let [weak, standard, strong] = STRENGTHS.map(dark_band);
+        assert!((0.006..=0.008).contains(&standard), "standard {standard}");
+        assert!(weak < standard, "weak {weak} standard {standard}");
+        assert!(standard < strong, "standard {standard} strong {strong}");
+        assert!(strong <= DARK_BUDGET.band, "strong {strong}");
+    }
+
+    #[test]
+    fn dark_relief_is_mostly_in_the_visible_band() {
+        for strength in STRENGTHS {
+            let field = dark_field(strength);
+            let (_, std) = mean_and_std(&field);
+            let ratio = dark_band(strength) / std;
+            assert!(ratio >= 0.6, "{strength:?}: band share {ratio}");
+        }
+    }
+
+    #[test]
+    fn dark_highlights_stay_low() {
+        for strength in STRENGTHS {
+            let field = dark_field(strength);
+            let low = field.iter().copied().fold(f32::MAX, f32::min);
+            let high = field.iter().copied().fold(f32::MIN, f32::max);
+            let target = dark_shading(strength);
+            assert!(
+                high <= target.highlight + 1.0 / QUANT_STEPS,
+                "{strength:?}: max {high}"
+            );
+            // Rounding to QUANT_STEPS can overshoot the shadow limit by one step.
+            assert!(
+                low >= -target.shadow - 1.0 / QUANT_STEPS,
+                "{strength:?}: min {low}"
+            );
+        }
+    }
+
+    /// The tile pixel as `0xRRGGBB`.
+    fn pixels(tile: &TileData) -> Vec<u32> {
+        tile.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| (u32::from(p[2]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[0]))
+            .collect()
+    }
+
+    #[test]
+    fn dither_stays_within_one_code() {
+        let background = DARK_THEME.editor_background;
+        for strength in STRENGTHS {
+            let key = key(true, strength);
+            let delta = generate_delta(&key);
+            let tile = generate_tile(&key, background);
+            let chroma = generate_chroma(&key);
+            for ((&step, &(da, db)), rgb) in delta.iter().zip(&chroma).zip(pixels(&tile)) {
+                let rounded = crate::color::shift_oklab(
+                    background,
+                    f64::from(step) / 1024.0,
+                    f64::from(da) / CHROMA_STEPS,
+                    f64::from(db) / CHROMA_STEPS,
+                );
+                for shift in [16, 8, 0] {
+                    let a = i32::from(((rgb >> shift) & 0xff) as u8);
+                    let b = i32::from(((rounded >> shift) & 0xff) as u8);
+                    assert!((a - b).abs() <= 1, "{strength:?}: {rgb:06x} vs {rounded:06x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chroma_mottle_follows_the_recipe() {
+        for strength in STRENGTHS {
+            let key = key(true, strength);
+            let field = generate_chroma(&key);
+            let peak = chroma_peak(strength);
+            let tolerance = 2.0 / CHROMA_STEPS;
+            let (mut sum_a, mut sum_b) = (0.0_f64, 0.0_f64);
+            let mut max_chroma = 0.0_f64;
+            for &(da, db) in &field {
+                let (da, db) = (f64::from(da) / CHROMA_STEPS, f64::from(db) / CHROMA_STEPS);
+                sum_a += da;
+                sum_b += db;
+                max_chroma = max_chroma.max(da.hypot(db));
+            }
+            assert!(
+                max_chroma <= peak + tolerance,
+                "{strength:?}: max chroma {max_chroma}"
+            );
+            let count = field.len() as f64;
+            let hue = (sum_b / count).atan2(sum_a / count).to_degrees();
+            assert!((58.0..=82.0).contains(&hue), "{strength:?}: hue {hue}");
+            let [mean_a, mean_b] = dark_mean_chroma(strength);
+            assert!(
+                (sum_a / count - mean_a).abs() <= 0.0008,
+                "{strength:?}: a {} vs {mean_a}",
+                sum_a / count
+            );
+            assert!(
+                (sum_b / count - mean_b).abs() <= 0.0008,
+                "{strength:?}: b {} vs {mean_b}",
+                sum_b / count
+            );
+        }
+    }
+
+    #[test]
+    fn chroma_mottle_keeps_the_luminance() {
+        let background = DARK_THEME.editor_background;
+        for strength in STRENGTHS {
+            let key = key(true, strength);
+            let delta = generate_delta(&key);
+            let chroma = generate_chroma(&key);
+
+            // Real-valued colors, before the 8-bit rounding.
+            let [lightness, a, b] = to_oklab(background);
+            let real_luminance = |step: i16, da: f64, db: f64| {
+                let dl = f64::from(step) / f64::from(QUANT_STEPS);
+                let code = oklab_to_srgb_f((lightness + dl).clamp(0.0, 1.0), a + da, b + db);
+                let channel = |value: f64| {
+                    let value = value / 255.0;
+                    if value <= 0.03928 {
+                        value / 12.92
+                    } else {
+                        ((value + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * channel(code[0]) + 0.7152 * channel(code[1]) + 0.0722 * channel(code[2])
+            };
+            let mut seen = std::collections::HashSet::new();
+            for (&step, &(da, db)) in delta.iter().zip(&chroma) {
+                if !seen.insert((step, da, db)) {
+                    continue;
+                }
+                let without = real_luminance(step, 0.0, 0.0);
+                let with = real_luminance(step, f64::from(da) / CHROMA_STEPS, f64::from(db) / CHROMA_STEPS);
+                let ratio = with / without;
+                assert!(
+                    (0.97..=1.03).contains(&ratio),
+                    "{strength:?}: step {step} chroma ({da}, {db}): {ratio}"
+                );
+            }
+
+            // The 8-bit rounding noise averages out over the whole tile.
+            let flat = vec![(0_i8, 0_i8); delta.len()];
+            let plain = pixels(&dithered_tile(&key, background, &delta, &flat));
+            let mottled = pixels(&generate_tile(&key, background));
+            let mean = |tile: &[u32]| tile.iter().map(|&rgb| luminance(rgb)).sum::<f64>() / tile.len() as f64;
+            let ratio = mean(&mottled) / mean(&plain);
+            assert!(
+                (0.97..=1.03).contains(&ratio),
+                "{strength:?}: mean luminance ratio {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn dithered_tile_keeps_the_band_energy() {
+        let background = DARK_THEME.editor_background;
+        let base = to_oklab(background)[0];
+        for strength in STRENGTHS {
+            let key = key(true, strength);
+            let n = key.tile_px();
+            let tile = generate_tile(&key, background);
+            let seen: Vec<f32> = pixels(&tile)
+                .iter()
+                .map(|&rgb| (to_oklab(rgb)[0] - base) as f32)
+                .collect();
+            let before = band_rms(&dark_field(strength), n, key.scale());
+            let after = band_rms(&seen, n, key.scale());
+            let ratio = after / before;
+            assert!((0.85..=1.25).contains(&ratio), "{strength:?}: ratio {ratio}");
+        }
+    }
+
+    /// Band RMS of the lightness read back from the final BGRA tile at the
+    /// scale factor 2 (768 px tile).
+    fn final_tile_band(strength: PaperTextureStrength) -> f32 {
+        let background = DARK_THEME.editor_background;
+        let base = to_oklab(background)[0];
+        let key = TextureKey::new(true, strength, 2.0);
+        let tile = generate_tile(&key, background);
+        let seen: Vec<f32> = pixels(&tile)
+            .iter()
+            .map(|&rgb| (to_oklab(rgb)[0] - base) as f32)
+            .collect();
+        band_rms(&seen, key.tile_px(), key.scale())
+    }
+
+    #[test]
+    fn final_dark_tile_band_rms_increases_with_strength_and_standard_is_visible() {
+        let [weak, standard, strong] = STRENGTHS.map(final_tile_band);
+        assert!(weak < standard, "weak {weak} standard {standard}");
+        assert!(standard < strong, "standard {standard} strong {strong}");
+        assert!(
+            (0.005..=0.009).contains(&standard),
+            "standard {standard}"
+        );
+    }
+
+    #[test]
+    fn final_tile_is_continuous_across_the_seam() {
+        let background = DARK_THEME.editor_background;
+        let key = key(true, PaperTextureStrength::Standard);
+        let n = key.tile_px();
+        let tile = generate_tile(&key, background);
+        let sum = |x: usize, y: usize| {
+            let p = &tile.bgra[(y * n + x) * 4..][..3];
+            i32::from(p[0]) + i32::from(p[1]) + i32::from(p[2])
+        };
+        let mut interior = Vec::with_capacity(2 * n * n);
+        for y in 0..n - 1 {
+            for x in 0..n - 1 {
+                interior.push((sum(x + 1, y) - sum(x, y)).unsigned_abs());
+                interior.push((sum(x, y + 1) - sum(x, y)).unsigned_abs());
+            }
+        }
+        interior.sort_unstable();
+        let p99 = interior[interior.len() * 99 / 100] as f32;
+        let across_x = (0..n)
+            .map(|y| (sum(0, y) - sum(n - 1, y)).unsigned_abs() as f32)
+            .sum::<f32>()
+            / n as f32;
+        let across_y = (0..n)
+            .map(|x| (sum(x, 0) - sum(x, n - 1)).unsigned_abs() as f32)
+            .sum::<f32>()
+            / n as f32;
+        assert!(across_x <= p99, "{across_x} > {p99}");
+        assert!(across_y <= p99, "{across_y} > {p99}");
     }
 
     #[test]
