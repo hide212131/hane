@@ -236,6 +236,11 @@ pub struct Settings {
     /// (`drying_ink_gloss` key, Issue #804). Display only. A missing or invalid
     /// value means `true`.
     pub drying_ink_gloss: bool,
+    /// Whether dry text gets a faint lightness flow, like ink running out and
+    /// being dipped again (`ink_flow` key, Issue #804). Display only. Off until
+    /// the user turns it on; a missing key or any value other than `true` means
+    /// off.
+    pub ink_flow: bool,
     /// The body font family the user asked for (`body_font_family` key, Issue
     /// #804). Stored exactly as typed; empty (or missing) means the system
     /// default. Display only.
@@ -287,6 +292,7 @@ impl Default for Settings {
             drying_ink_band: true,
             drying_ink_soak: true,
             drying_ink_gloss: true,
+            ink_flow: false,
             body_font_family: String::new(),
             drying_ink_speed: DryingInkSpeed::default(),
             drying_ink_strength: DryingInkStrength::default(),
@@ -708,6 +714,7 @@ impl SettingsRepository for FileStateStore {
             "voice_document_context={}\n",
             settings.voice_document_context
         ));
+        contents.push_str(&format!("ink_flow={}\n", settings.ink_flow));
         if !settings.body_font_family.is_empty() {
             contents.push_str("body_font_family=");
             contents.push_str(&escape_line(&settings.body_font_family));
@@ -768,6 +775,8 @@ fn settings_from_read(read: io::Result<String>) -> Settings {
                     settings.drying_ink_soak = value != "false";
                 } else if let Some(value) = line.strip_prefix("drying_ink_gloss=") {
                     settings.drying_ink_gloss = value != "false";
+                } else if let Some(value) = line.strip_prefix("ink_flow=") {
+                    settings.ink_flow = value == "true";
                 } else if let Some(value) = line.strip_prefix("body_font_family=") {
                     settings.body_font_family = unescape_line(value);
                 } else if let Some(value) = line.strip_prefix("drying_ink_speed=") {
@@ -1152,6 +1161,7 @@ mod tests {
             drying_ink_band: false,
             drying_ink_soak: false,
             drying_ink_gloss: false,
+            ink_flow: true,
             body_font_family: "Klee One".to_owned(),
             drying_ink_speed: DryingInkSpeed::Slow,
             drying_ink_strength: DryingInkStrength::Strong,
@@ -1374,6 +1384,7 @@ mod tests {
                     drying_ink_band: true,
                     drying_ink_soak: true,
                     drying_ink_gloss: true,
+                    ink_flow: false,
                     body_font_family: String::new(),
                     drying_ink_speed: DryingInkSpeed::Standard,
                     drying_ink_strength: DryingInkStrength::Standard,
@@ -1581,6 +1592,32 @@ mod tests {
             assert!(loaded.drying_ink_gloss, "value {value:?}");
         }
         assert!(!load_after_writing("drying_ink_gloss=false\n").drying_ink_gloss);
+    }
+
+    #[test]
+    fn ink_flow_round_trips_and_defaults_to_false() {
+        let root = temporary_directory("state-ink-flow-round-trip");
+        let store = FileStateStore::at(&root);
+        for enabled in [false, true] {
+            let settings = Settings {
+                ink_flow: enabled,
+                ..Settings::default()
+            };
+            SettingsRepository::store(&store, &settings).unwrap();
+            let text = fs::read_to_string(root.join("settings.conf")).unwrap();
+            assert!(text.contains(&format!("ink_flow={enabled}\n")));
+            let loaded = SettingsRepository::load(&FileStateStore::at(&root));
+            assert_eq!(loaded.ink_flow, enabled);
+            assert_eq!(loaded, settings);
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert!(!Settings::default().ink_flow);
+        assert!(!load_after_writing("autosave=false\n").ink_flow);
+        for value in ["maybe", "", "TRUE", "1", "false"] {
+            let loaded = load_after_writing(&format!("ink_flow={value}\n"));
+            assert!(!loaded.ink_flow, "value {value:?}");
+        }
+        assert!(load_after_writing("ink_flow=true\n").ink_flow);
     }
 
     #[test]

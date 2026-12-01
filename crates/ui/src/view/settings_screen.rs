@@ -758,6 +758,16 @@ impl EditorView {
                     view.set_drying_ink_gloss(*checked, cx);
                 });
             });
+        // Independent of the drying-ink switch: it shapes dry text only.
+        let ink_flow_view = cx.entity();
+        let ink_flow = Checkbox::new("settings-ink-flow")
+            .checked(self.ink_flow_enabled())
+            .label("文字に墨継ぎの濃淡をつける")
+            .on_click(move |checked, _window, app| {
+                ink_flow_view.update(app, |view, cx| {
+                    view.set_ink_flow(*checked, cx);
+                });
+            });
         let current_speed = self.drying_ink_speed();
         let speed_view = cx.entity();
         let speed_buttons = [
@@ -898,6 +908,7 @@ impl EditorView {
                             .child(plain_text)
                             .child(syntax_highlight),
                     )
+                    .child(card("settings-ink-flow-card").child(ink_flow))
                     .child(
                         card("settings-drying-ink-card")
                             .child(drying_ink)

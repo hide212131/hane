@@ -11,7 +11,7 @@
 //! amplitude stays inside a fixed budget (`LIGHT_BUDGET` / `DARK_BUDGET`) so
 //! that every foreground token keeps its WCAG contrast.
 
-use crate::color::{oklab_to_srgb_f, shift_lightness, to_oklab};
+use crate::color::{mix, oklab_to_srgb_f, shift_lightness, to_oklab};
 use gpui::{
     App, Bounds, Corners, Element, ElementId, GlobalElementId, IntoElement, LayoutId, Pixels,
     Position, RenderImage, Style, Window, point, px, relative,
@@ -169,12 +169,6 @@ impl TextureKey {
 }
 
 // --- Deterministic noise -------------------------------------------------
-
-fn mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
 
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 

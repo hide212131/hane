@@ -16,6 +16,7 @@ mod color;
 pub mod context_menu;
 mod icons;
 mod ink;
+mod ink_flow;
 mod input;
 mod input_mode;
 #[cfg(any(feature = "instrument", feature = "timing-probe"))]

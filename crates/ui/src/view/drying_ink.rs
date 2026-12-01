@@ -118,6 +118,21 @@ impl EditorView {
         cx.notify();
     }
 
+    pub(crate) fn ink_flow_enabled(&self) -> bool {
+        self.settings.ink_flow
+    }
+
+    /// Turns the dry-text lightness flow on or off. Only the text color of dry
+    /// text depends on it; the ledger and its wakeups are untouched.
+    pub(crate) fn set_ink_flow(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.ink_flow == on {
+            return;
+        }
+        self.settings.ink_flow = on;
+        self.store_settings();
+        cx.notify();
+    }
+
     pub(crate) fn drying_ink_speed(&self) -> DryingInkSpeed {
         self.settings.drying_ink_speed
     }
@@ -181,6 +196,7 @@ impl EditorView {
             } else {
                 0.0
             },
+            flow: self.settings.ink_flow,
         }
     }
 
@@ -1015,6 +1031,23 @@ mod tests {
         assert!(!stores.settings().load().drying_ink_gloss);
         view.update(cx, |view, cx| view.set_drying_ink_gloss(true, cx));
         assert!(stores.settings().load().drying_ink_gloss);
+    }
+
+    #[gpui::test]
+    fn the_ink_flow_switch_defaults_to_off_and_is_stored(cx: &mut gpui::TestAppContext) {
+        let stores = StateStores::memory();
+        let (view, cx) = open_view(cx, "", stores.clone());
+        view.read_with(cx, |view, _| assert!(!view.ink_flow_enabled()));
+        let flow = |view: &TestView, cx: &mut TestCx| {
+            view.update(cx, |view, cx| view.drying_ink_frame(cx).params.flow)
+        };
+        assert!(!flow(&view, cx));
+        view.update(cx, |view, cx| view.set_ink_flow(true, cx));
+        assert!(flow(&view, cx));
+        assert!(stores.settings().load().ink_flow);
+        view.update(cx, |view, cx| view.set_ink_flow(false, cx));
+        assert!(!flow(&view, cx));
+        assert!(!stores.settings().load().ink_flow);
     }
 
     /// 1 回の wakeup が持つ (完了フラグ, (行, 列, 値) の列)。

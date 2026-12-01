@@ -1,5 +1,13 @@
 //! Color math shared by the drying ink and the paper texture: sRGB <-> OKLab
-//! conversion and lightness-only shifts.
+//! conversion and lightness-only shifts, plus the splitmix finalizer both the
+//! texture noise and the ink flow hash with.
+
+/// splitmix64 finalizer: a stable, version-independent bit mixer.
+pub(crate) fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
 fn srgb_to_linear(channel: u32) -> f64 {
     let value = f64::from(channel & 0xff) / 255.0;

@@ -52,6 +52,8 @@ pub(crate) struct InkParams {
     /// OKLab chroma of the wet gloss at level 4 (Issue #804, phase B1); 0 when
     /// the gloss is off.
     pub(crate) gloss_chroma: f32,
+    /// Whether dry text gets the ink-flow lightness (Issue #804, phase B3).
+    pub(crate) flow: bool,
 }
 
 impl Default for InkParams {
@@ -65,6 +67,7 @@ impl Default for InkParams {
             strength: DryingInkStrength::Standard,
             paper: None,
             gloss_chroma: DryingInkStrength::Standard.gloss_chroma(),
+            flow: false,
         }
     }
 }
@@ -1624,6 +1627,59 @@ mod tests {
                             assert!(contrast >= 4.5, "{label}: {token:06x} contrast {contrast}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Issue #804, phase B3: the contrast cap of every ink-flow token is the most
+    /// the flow may move it on the worst background (the darkest texture pixel in
+    /// a light theme, the brightest in a dark one, under the deepest soak and band
+    /// a dry stretch can sit in) without dropping below 4.5.
+    #[test]
+    fn flow_fade_caps_keep_every_token_readable() {
+        use crate::ink_flow::{FlowToken, flow_cap, flow_color};
+        // The search stops at the flow's own largest shift (0.033).
+        const SEARCH_MAX_MILLI: u8 = 33;
+        // How far under the largest readable shift a cap may sit.
+        const SLACK_MILLI: u8 = 12;
+        for (theme, dark) in [(DEFAULT_THEME, false), (DARK_THEME, true)] {
+            let texture = worst_texture_pixel(&theme, dark);
+            let mut worst_y = channel_luminance(rgb_channels(texture));
+            for strength in STRENGTHS {
+                let (light_depth, dark_depth) = strength.soak_depth();
+                let depth = if dark { dark_depth } else { light_depth };
+                let soak = soak_color(theme.editor_background, depth);
+                for band in [0.0, 1.0] {
+                    let alpha = soak_alpha(0, band, strength, dark);
+                    let y = channel_luminance(blend(texture, soak, alpha));
+                    worst_y = if dark { worst_y.max(y) } else { worst_y.min(y) };
+                }
+            }
+            let contrast = |color: u32| {
+                let t = channel_luminance(rgb_channels(color));
+                (t.max(worst_y) + 0.05) / (t.min(worst_y) + 0.05)
+            };
+            for (token, base) in [
+                (FlowToken::Foreground, theme.foreground),
+                (FlowToken::Quote, theme.quote_foreground),
+            ] {
+                let cap = flow_cap(token, dark);
+                let mut readable = 0;
+                while readable < SEARCH_MAX_MILLI
+                    && contrast(flow_color(base, readable + 1, dark)) >= 4.5
+                {
+                    readable += 1;
+                }
+                let label = format!("dark={dark} {token:?}");
+                assert!(contrast(base) >= 4.5, "{label}: base");
+                assert!(cap <= readable, "{label}: cap {cap} > readable {readable}");
+                assert!(
+                    readable - cap <= SLACK_MILLI,
+                    "{label}: cap {cap} is far below readable {readable}"
+                );
+                for milli in 0..=cap {
+                    assert!(contrast(flow_color(base, milli, dark)) >= 4.5, "{label}: {milli}");
                 }
             }
         }
