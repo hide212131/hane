@@ -8,7 +8,10 @@
 //! to the next dip point. Nothing here is stored.
 
 use crate::color::{mix, shift_lightness};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Largest fade, reached just before the next dip.
@@ -126,6 +129,57 @@ pub(crate) fn flow_graphemes(text: &str) -> Vec<FlowGrapheme> {
         previous = Some(grapheme);
     }
     graphemes
+}
+
+/// Most source lines kept; the cache is dropped whole beyond this.
+const FLOW_CACHE_LINES: usize = 512;
+
+/// [`flow_graphemes`] shared per source line, so a line wrapped into many rows
+/// is computed once. Keyed by a hash of the line's content and checked against
+/// the stored text, so a changed line never gets an older line's result. It
+/// lives and is cleared together with the view's block layout cache.
+#[derive(Clone, Default)]
+pub(crate) struct FlowCache {
+    lines: Rc<RefCell<HashMap<u64, (Box<str>, Rc<[FlowGrapheme]>)>>>,
+}
+
+impl FlowCache {
+    pub(crate) fn graphemes(&self, text: &str) -> Rc<[FlowGrapheme]> {
+        let key = fnv1a(text.as_bytes());
+        let mut lines = self.lines.borrow_mut();
+        if let Some((stored, graphemes)) = lines.get(&key)
+            && &**stored == text
+        {
+            return Rc::clone(graphemes);
+        }
+        let graphemes: Rc<[FlowGrapheme]> = flow_graphemes(text).into();
+        if lines.len() >= FLOW_CACHE_LINES {
+            lines.clear();
+        }
+        lines.insert(key, (text.into(), Rc::clone(&graphemes)));
+        graphemes
+    }
+
+    pub(crate) fn clear(&self) {
+        self.lines.borrow_mut().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lines.borrow().len()
+    }
+}
+
+impl std::fmt::Debug for FlowCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FlowCache")
+    }
+}
+
+impl PartialEq for FlowCache {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.lines, &other.lines)
+    }
 }
 
 /// `base` moved `milli` thousandths of lightness toward the background: lighter
@@ -277,6 +331,33 @@ mod tests {
             assert_eq!(a.range.start + other.len(), b.range.start);
             assert_eq!(a.distance, b.distance);
         }
+    }
+
+    #[test]
+    fn the_cache_matches_a_direct_computation_and_computes_a_line_once() {
+        let cache = FlowCache::default();
+        let line = "墨継ぎの濃淡は、その行の文字だけで決まる。あいうえおかきくけこ";
+        let direct = flow_graphemes(line);
+        for _ in 0..5 {
+            assert_eq!(&*cache.graphemes(line), direct.as_slice());
+        }
+        assert_eq!(cache.len(), 1);
+        let first = cache.graphemes(line);
+        assert!(Rc::ptr_eq(&first, &cache.graphemes(line)));
+    }
+
+    #[test]
+    fn an_edited_line_never_gets_the_old_result() {
+        let cache = FlowCache::default();
+        let before = "あいうえお、かきくけこ。さしすせそ";
+        let after = "あいうえお、かきくけこ！さしすせそた";
+        let old = cache.graphemes(before);
+        let new = cache.graphemes(after);
+        assert_eq!(&*old, flow_graphemes(before).as_slice());
+        assert_eq!(&*new, flow_graphemes(after).as_slice());
+        assert_eq!(cache.len(), 2);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]

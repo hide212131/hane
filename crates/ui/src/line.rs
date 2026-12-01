@@ -8,7 +8,7 @@
 )]
 
 use crate::ink::{InkFrame, band_color, gloss_color, ink_color, soak_alpha, soak_color_on};
-use crate::ink_flow::{FlowToken, flow_cap, flow_color, flow_graphemes};
+use crate::ink_flow::{FlowToken, flow_cap, flow_color};
 use crate::input_mode::KeyboardInputMode;
 use crate::mermaid::DiagramPaint;
 use crate::ranges::partition;
@@ -1464,7 +1464,7 @@ fn row_flow_runs(
     };
     let origin = line.source_range.start.0;
     let mut runs: Vec<(Range<usize>, u8)> = Vec::new();
-    for grapheme in flow_graphemes(&source) {
+    for grapheme in ink.flow.graphemes(&source).iter() {
         if grapheme.milli == 0 {
             continue;
         }
@@ -3429,6 +3429,7 @@ mod tests {
             wet: vec![(range, 4); wet],
             band: band.then_some((range, 1.0)),
             params: soak_params(true),
+            flow: Default::default(),
         };
         assert!(!soak_exceeds_budget(&frame(MAX_SOAK_PATCHES, false)));
         assert!(!soak_exceeds_budget(&frame(MAX_SOAK_PATCHES - 1, true)));

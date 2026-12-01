@@ -1206,6 +1206,8 @@ pub struct EditorView {
     /// frames so scrolling back, or typing in another block, does not re-shape
     /// text that has not changed.
     layout_cache: HashMap<BlockId, LayoutCacheEntry>,
+    /// Ink flow per source line (content-keyed); lives with `layout_cache`.
+    flow_cache: crate::ink_flow::FlowCache,
     /// Width of the text column the rows were laid out for. A change to it
     /// invalidates every layout, which is why it is recorded rather than
     /// recomputed.
@@ -2698,6 +2700,7 @@ impl EditorView {
         self.block_cache.clear();
         self.line_owners.clear();
         self.layout_cache.clear();
+        self.flow_cache.clear();
         self.caret_geometry = None;
         self.pending_caret_visibility_after_layout = false;
         self.cancel_center_caret();
@@ -3887,6 +3890,7 @@ impl EditorView {
         self.layout_font_revision = font_revision;
         self.block_cache.clear();
         self.layout_cache.clear();
+        self.flow_cache.clear();
         if self.wheel_zoom_animation.is_none() {
             self.rebuild_height_estimates();
         }

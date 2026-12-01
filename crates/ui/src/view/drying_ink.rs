@@ -300,6 +300,14 @@ impl EditorView {
     /// What the renderer needs for this frame. Empty while reading and while
     /// the switch is off. Also keeps the timer pointed at the next change.
     pub(crate) fn drying_ink_frame(&mut self, cx: &mut Context<Self>) -> InkFrame {
+        let frame = self.drying_ink_frame_without_flow_cache(cx);
+        InkFrame {
+            flow: self.flow_cache.clone(),
+            ..frame
+        }
+    }
+
+    fn drying_ink_frame_without_flow_cache(&mut self, cx: &mut Context<Self>) -> InkFrame {
         let params = self.ink_params();
         if !self.settings.drying_ink {
             self.drying_ink.timer = None;
@@ -307,6 +315,7 @@ impl EditorView {
                 wet: Vec::new(),
                 band: None,
                 params,
+                flow: Default::default(),
             };
         }
         self.sync_drying_ink();
@@ -326,6 +335,7 @@ impl EditorView {
                 wet: Vec::new(),
                 band: None,
                 params,
+                flow: Default::default(),
             }
         }
     }

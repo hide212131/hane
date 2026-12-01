@@ -11,6 +11,7 @@
 )]
 
 use crate::color::{from_oklab, shift_ab, shift_lightness, to_oklab};
+use crate::ink_flow::FlowCache;
 use crate::paper_texture::dark_mean_chroma;
 use hane_document::{Revision, RevisionDelta, RopeBuffer, SourceRange, TextBuffer};
 use hane_session::{DryingInkStrength, PaperTextureStrength, SessionId};
@@ -106,6 +107,9 @@ pub(crate) struct InkFrame {
     /// Band range with its opacity in `(0, 1]`.
     pub(crate) band: Option<(SourceRange, f32)>,
     pub(crate) params: InkParams,
+    /// Ink flow of source lines, shared by every row of the frame. The view
+    /// swaps in its own cache, which is cleared with the block layout cache.
+    pub(crate) flow: FlowCache,
 }
 
 #[derive(Clone, Debug)]
@@ -378,6 +382,7 @@ impl InkLedger {
             wet,
             band,
             params: *params,
+            flow: FlowCache::default(),
         }
     }
 

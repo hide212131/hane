@@ -275,6 +275,7 @@ impl EditorView {
             block_cache: HashMap::new(),
             line_owners: HashMap::new(),
             layout_cache: HashMap::new(),
+            flow_cache: Default::default(),
             content_width: 0.0,
             main_column_left: 0.0,
             layout_font_revision: 0,
