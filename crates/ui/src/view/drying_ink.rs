@@ -103,6 +103,21 @@ impl EditorView {
         cx.notify();
     }
 
+    pub(crate) fn drying_ink_gloss_enabled(&self) -> bool {
+        self.settings.drying_ink_gloss
+    }
+
+    /// Turns the wet gloss on or off. Only the text color of wet ink depends on
+    /// it; the ledger and its wakeups are untouched.
+    pub(crate) fn set_drying_ink_gloss(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.drying_ink_gloss == on {
+            return;
+        }
+        self.settings.drying_ink_gloss = on;
+        self.store_settings();
+        cx.notify();
+    }
+
     pub(crate) fn drying_ink_speed(&self) -> DryingInkSpeed {
         self.settings.drying_ink_speed
     }
@@ -161,6 +176,11 @@ impl EditorView {
                 .settings
                 .paper_texture
                 .then_some(self.settings.paper_texture_strength),
+            gloss_chroma: if self.settings.drying_ink_gloss {
+                self.settings.drying_ink_strength.gloss_chroma()
+            } else {
+                0.0
+            },
         }
     }
 
@@ -975,6 +995,60 @@ mod tests {
         assert_eq!(with_wet, without_wet);
         assert_eq!(with_wet, with_dry);
         assert_eq!(without_wet, without_dry);
+    }
+
+    #[gpui::test]
+    fn the_gloss_switch_defaults_to_on_and_is_stored(cx: &mut gpui::TestAppContext) {
+        let stores = StateStores::memory();
+        let (view, cx) = open_view(cx, "", stores.clone());
+        view.read_with(cx, |view, _| assert!(view.drying_ink_gloss_enabled()));
+        let chroma = |view: &TestView, cx: &mut TestCx| {
+            view.update(cx, |view, cx| view.drying_ink_frame(cx).params.gloss_chroma)
+        };
+        assert_eq!(chroma(&view, cx), DryingInkStrength::Standard.gloss_chroma());
+        view.update(cx, |view, cx| {
+            view.set_drying_ink_strength(DryingInkStrength::Strong, cx);
+        });
+        assert_eq!(chroma(&view, cx), DryingInkStrength::Strong.gloss_chroma());
+        view.update(cx, |view, cx| view.set_drying_ink_gloss(false, cx));
+        assert_eq!(chroma(&view, cx), 0.0);
+        assert!(!stores.settings().load().drying_ink_gloss);
+        view.update(cx, |view, cx| view.set_drying_ink_gloss(true, cx));
+        assert!(stores.settings().load().drying_ink_gloss);
+    }
+
+    fn typed_with_gloss(
+        cx: &mut gpui::TestAppContext,
+        gloss: bool,
+    ) -> (Rendered, Rendered, Vec<(bool, Vec<(usize, usize, u8)>)>) {
+        let (view, cx) = open_view(cx, "# Title\n\nbody\n", StateStores::memory());
+        view.update(cx, |view, cx| view.set_drying_ink_gloss(gloss, cx));
+        view.update(cx, |view, _| {
+            view.editor_mut()
+                .set_selection(Selection::caret(SourceOffset(14)))
+                .unwrap();
+        });
+        replace(&view, cx, "追加。");
+        let wet_state = rendered(&view, cx);
+        // Whether a wake-up is armed, and what is wet, at each step.
+        let mut wakeups = Vec::new();
+        for _ in 0..4 {
+            wakeups.push((timer_active(&view, cx), wet(&view, cx)));
+            advance(cx, Duration::from_secs(20));
+        }
+        advance(cx, Duration::from_secs(90));
+        let dry_state = rendered(&view, cx);
+        (wet_state, dry_state, wakeups)
+    }
+
+    #[gpui::test]
+    fn the_gloss_changes_neither_layout_nor_wakeups(cx: &mut gpui::TestAppContext) {
+        let (with_wet, with_dry, with_wakeups) = typed_with_gloss(cx, true);
+        let (without_wet, without_dry, without_wakeups) = typed_with_gloss(cx, false);
+        assert_eq!(with_wet, without_wet);
+        assert_eq!(with_dry, without_dry);
+        assert_eq!(with_wet, with_dry);
+        assert_eq!(with_wakeups, without_wakeups);
     }
 
     #[gpui::test]

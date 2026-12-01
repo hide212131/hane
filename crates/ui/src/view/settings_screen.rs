@@ -747,6 +747,16 @@ impl EditorView {
                     view.set_drying_ink_soak(*checked, cx);
                 });
             });
+        let gloss_view = cx.entity();
+        let drying_ink_gloss = Checkbox::new("settings-drying-ink-gloss")
+            .checked(self.drying_ink_gloss_enabled())
+            .disabled(!drying_ink_on)
+            .label("確定した文字に、乾くまで濡れたツヤを少し残す")
+            .on_click(move |checked, _window, app| {
+                gloss_view.update(app, |view, cx| {
+                    view.set_drying_ink_gloss(*checked, cx);
+                });
+            });
         let current_speed = self.drying_ink_speed();
         let speed_view = cx.entity();
         let speed_buttons = [
@@ -897,6 +907,7 @@ impl EditorView {
                                     .when(!drying_ink_on, |element| element.opacity(0.5))
                                     .child(drying_ink_band)
                                     .child(drying_ink_soak)
+                                    .child(drying_ink_gloss)
                                     .child(
                                         div()
                                             .text_color(rgb(self.theme.quote_foreground))

@@ -131,6 +131,16 @@ impl DryingInkStrength {
         }
     }
 
+    /// OKLab chroma of the wet gloss at wetness level 4 (Issue #804); level 3
+    /// gets half of it.
+    pub fn gloss_chroma(self) -> f32 {
+        match self {
+            Self::Weak => 0.010,
+            Self::Standard => 0.015,
+            Self::Strong => 0.020,
+        }
+    }
+
     /// OKLab lightness difference of the band background.
     pub fn band_delta_l(self) -> f32 {
         match self {
@@ -222,6 +232,10 @@ pub struct Settings {
     /// Whether wet ink soaks the paper behind it (`drying_ink_soak` key,
     /// Issue #788). Display only. A missing or invalid value means `true`.
     pub drying_ink_soak: bool,
+    /// Whether wet text keeps a faint cool gloss until it dries
+    /// (`drying_ink_gloss` key, Issue #804). Display only. A missing or invalid
+    /// value means `true`.
+    pub drying_ink_gloss: bool,
     /// How long the ink takes to dry (`drying_ink_speed` key).
     pub drying_ink_speed: DryingInkSpeed,
     /// How strongly the ink and band stand out (`drying_ink_strength` key).
@@ -268,6 +282,7 @@ impl Default for Settings {
             drying_ink: true,
             drying_ink_band: true,
             drying_ink_soak: true,
+            drying_ink_gloss: true,
             drying_ink_speed: DryingInkSpeed::default(),
             drying_ink_strength: DryingInkStrength::default(),
             paper_texture: true,
@@ -661,7 +676,7 @@ impl SettingsRepository for FileStateStore {
         }
         fs::create_dir_all(&self.root)?;
         let mut contents = format!(
-            "autosave={}\ntheme={}\nsidebar_sort={}\nauto_update_check={}\nplain_text_mode={}\nsyntax_highlight={}\ndrying_ink={}\ndrying_ink_band={}\ndrying_ink_soak={}\ndrying_ink_speed={}\ndrying_ink_strength={}\npaper_texture={}\npaper_texture_strength={}\nwhisparrot_link={}\nvoice_composition={}\n",
+            "autosave={}\ntheme={}\nsidebar_sort={}\nauto_update_check={}\nplain_text_mode={}\nsyntax_highlight={}\ndrying_ink={}\ndrying_ink_band={}\ndrying_ink_soak={}\ndrying_ink_gloss={}\ndrying_ink_speed={}\ndrying_ink_strength={}\npaper_texture={}\npaper_texture_strength={}\nwhisparrot_link={}\nvoice_composition={}\n",
             settings.autosave,
             settings.theme.as_str(),
             settings.sidebar_sort.as_str(),
@@ -671,6 +686,7 @@ impl SettingsRepository for FileStateStore {
             settings.drying_ink,
             settings.drying_ink_band,
             settings.drying_ink_soak,
+            settings.drying_ink_gloss,
             settings.drying_ink_speed.as_str(),
             settings.drying_ink_strength.as_str(),
             settings.paper_texture,
@@ -740,6 +756,8 @@ fn settings_from_read(read: io::Result<String>) -> Settings {
                     settings.drying_ink_band = value != "false";
                 } else if let Some(value) = line.strip_prefix("drying_ink_soak=") {
                     settings.drying_ink_soak = value != "false";
+                } else if let Some(value) = line.strip_prefix("drying_ink_gloss=") {
+                    settings.drying_ink_gloss = value != "false";
                 } else if let Some(value) = line.strip_prefix("drying_ink_speed=") {
                     settings.drying_ink_speed = DryingInkSpeed::parse(value);
                 } else if let Some(value) = line.strip_prefix("drying_ink_strength=") {
@@ -1121,6 +1139,7 @@ mod tests {
             drying_ink: false,
             drying_ink_band: false,
             drying_ink_soak: false,
+            drying_ink_gloss: false,
             drying_ink_speed: DryingInkSpeed::Slow,
             drying_ink_strength: DryingInkStrength::Strong,
             paper_texture: true,
@@ -1341,6 +1360,7 @@ mod tests {
                     drying_ink: true,
                     drying_ink_band: true,
                     drying_ink_soak: true,
+                    drying_ink_gloss: true,
                     drying_ink_speed: DryingInkSpeed::Standard,
                     drying_ink_strength: DryingInkStrength::Standard,
                     paper_texture: false,
@@ -1524,6 +1544,32 @@ mod tests {
     }
 
     #[test]
+    fn drying_ink_gloss_round_trips_and_defaults_to_true() {
+        let root = temporary_directory("state-drying-ink-gloss-round-trip");
+        let store = FileStateStore::at(&root);
+        for enabled in [false, true] {
+            let settings = Settings {
+                drying_ink_gloss: enabled,
+                ..Settings::default()
+            };
+            SettingsRepository::store(&store, &settings).unwrap();
+            let text = fs::read_to_string(root.join("settings.conf")).unwrap();
+            assert!(text.contains(&format!("drying_ink_gloss={enabled}\n")));
+            let loaded = SettingsRepository::load(&FileStateStore::at(&root));
+            assert_eq!(loaded.drying_ink_gloss, enabled);
+            assert_eq!(loaded, settings);
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert!(Settings::default().drying_ink_gloss);
+        assert!(load_after_writing("autosave=false\n").drying_ink_gloss);
+        for value in ["maybe", "", "FALSE", "0"] {
+            let loaded = load_after_writing(&format!("drying_ink_gloss={value}\n"));
+            assert!(loaded.drying_ink_gloss, "value {value:?}");
+        }
+        assert!(!load_after_writing("drying_ink_gloss=false\n").drying_ink_gloss);
+    }
+
+    #[test]
     fn soak_depth_follows_the_drying_ink_strength() {
         assert_eq!(DryingInkStrength::Weak.soak_depth(), (0.033, 0.030));
         assert_eq!(DryingInkStrength::Standard.soak_depth(), (0.050, 0.045));
@@ -1614,6 +1660,9 @@ mod tests {
         assert_eq!(DryingInkStrength::Weak.band_delta_l(), 0.02);
         assert_eq!(DryingInkStrength::Standard.band_delta_l(), 0.03);
         assert_eq!(DryingInkStrength::Strong.band_delta_l(), 0.045);
+        assert_eq!(DryingInkStrength::Weak.gloss_chroma(), 0.010);
+        assert_eq!(DryingInkStrength::Standard.gloss_chroma(), 0.015);
+        assert_eq!(DryingInkStrength::Strong.gloss_chroma(), 0.020);
     }
 
     #[test]

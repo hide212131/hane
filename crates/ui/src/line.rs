@@ -7,7 +7,7 @@
     reason = "line rendering keeps GPUI-facing arguments and run assembly together"
 )]
 
-use crate::ink::{InkFrame, band_color, ink_color, soak_alpha, soak_color_on};
+use crate::ink::{InkFrame, band_color, gloss_color, ink_color, soak_alpha, soak_color_on};
 use crate::input_mode::KeyboardInputMode;
 use crate::mermaid::DiagramPaint;
 use crate::ranges::partition;
@@ -1373,30 +1373,50 @@ fn theme_is_dark(theme: &Theme) -> bool {
     luminance.cbrt() < 0.5
 }
 
-/// The color a segment's text takes while its ink is wet, or `None` when the
-/// segment keeps the color it already has: dry text, a document-find match and
-/// the IME composition are never recolored. The base is the color the segment
-/// would otherwise be painted in, in the renderer's own priority order.
-fn segment_ink_color(
+/// The single place that decides a segment's text color beyond the renderer's
+/// default, or `None` when the segment keeps the color it already has. A
+/// document-find match and the IME composition are never recolored. The base is
+/// the color the segment would otherwise be painted in, in the renderer's own
+/// priority order (link > syntax tone > quote > foreground). Then, in order:
+/// wet ink (`level >= 1`) moves the lightness, and the wet gloss tints plain
+/// and quote text only. Dry text goes through `dry_text_color`.
+fn segment_text_color(
     segment: &LineSegment,
     level: u8,
     display: BlockDisplay,
     theme: &Theme,
     params: &crate::ink::InkParams,
 ) -> Option<u32> {
-    if level == 0 || segment.find_match || segment.marked {
+    if segment.find_match || segment.marked {
         return None;
     }
+    let mut glossable = false;
     let base = if segment.display.link_color {
         link_text_color(*theme, segment.link_hover)
     } else if let Some(tone) = segment_syntax_tone(segment) {
         syntax_tone_color(theme, tone)
     } else if display.tint == BlockTint::Muted {
+        glossable = true;
         theme.quote_foreground
     } else {
+        glossable = true;
         theme.foreground
     };
-    Some(ink_color(base, level, params.delta_l, theme_is_dark(theme)))
+    if level == 0 {
+        let color = dry_text_color(base);
+        return (color != base).then_some(color);
+    }
+    let inked = ink_color(base, level, params.delta_l, theme_is_dark(theme));
+    Some(if glossable {
+        gloss_color(inked, level, params.gloss_chroma)
+    } else {
+        inked
+    })
+}
+
+/// Hook for the color of dry text. It leaves the color unchanged for now.
+fn dry_text_color(base: u32) -> u32 {
+    base
 }
 
 /// One row of a block: the text that fits on it, with the caret, selection and
@@ -1766,7 +1786,7 @@ pub(crate) fn row_element(
                     })
                     // Last, so wet ink overrides the final color of the stretch.
                     .when_some(
-                        segment_ink_color(
+                        segment_text_color(
                             segment,
                             ink_level_for(&segment.visual_range, &ink_visuals),
                             display,
@@ -2076,7 +2096,7 @@ fn table_row_element(
                                     .debug_selector(move || selector.clone())
                             })
                             .when_some(
-                                segment_ink_color(
+                                segment_text_color(
                                     &segment,
                                     ink_level_for(&segment.visual_range, &fragment_ink),
                                     display,
@@ -2819,16 +2839,16 @@ mod tests {
     }
 
     #[test]
-    fn wet_ink_recolors_plain_text_but_not_matches_or_composition() {
+    fn segment_text_color_recolors_plain_text_but_not_matches_or_composition() {
         use crate::theme::{DARK_THEME, DEFAULT_THEME};
         let params = crate::ink::InkParams::default();
         let display = BlockDisplay::default();
         let plain = plain_segment();
-        let wet = segment_ink_color(&plain, 4, display, &DEFAULT_THEME, &params)
+        let wet = segment_text_color(&plain, 4, display, &DEFAULT_THEME, &params)
             .expect("wet text is recolored");
         assert_ne!(wet, DEFAULT_THEME.foreground);
         assert_eq!(
-            segment_ink_color(&plain, 0, display, &DEFAULT_THEME, &params),
+            segment_text_color(&plain, 0, display, &DEFAULT_THEME, &params),
             None
         );
         let matched = LineSegment {
@@ -2836,7 +2856,7 @@ mod tests {
             ..plain_segment()
         };
         assert_eq!(
-            segment_ink_color(&matched, 4, display, &DEFAULT_THEME, &params),
+            segment_text_color(&matched, 4, display, &DEFAULT_THEME, &params),
             None
         );
         let composing = LineSegment {
@@ -2844,11 +2864,56 @@ mod tests {
             ..plain_segment()
         };
         assert_eq!(
-            segment_ink_color(&composing, 4, display, &DEFAULT_THEME, &params),
+            segment_text_color(&composing, 4, display, &DEFAULT_THEME, &params),
             None
         );
         assert!(!theme_is_dark(&DEFAULT_THEME));
         assert!(theme_is_dark(&DARK_THEME));
+    }
+
+    #[test]
+    fn segment_text_color_gloss_applies_to_plain_and_quote_only() {
+        use crate::theme::{DARK_THEME, DEFAULT_THEME};
+        let display = BlockDisplay::default();
+        let quote = BlockDisplay {
+            tint: BlockTint::Muted,
+            ..BlockDisplay::default()
+        };
+        let on = crate::ink::InkParams::default();
+        let off = crate::ink::InkParams {
+            gloss_chroma: 0.0,
+            ..on
+        };
+        let link = LineSegment {
+            display: InlineDisplay {
+                link_color: true,
+                ..InlineDisplay::default()
+            },
+            ..plain_segment()
+        };
+        for theme in [DEFAULT_THEME, DARK_THEME] {
+            for level in 1..=4_u8 {
+                // Links keep the same color with the gloss on and off.
+                assert_eq!(
+                    segment_text_color(&link, level, display, &theme, &on),
+                    segment_text_color(&link, level, display, &theme, &off),
+                );
+                for block in [display, quote] {
+                    let plain = plain_segment();
+                    let without = segment_text_color(&plain, level, block, &theme, &off);
+                    let with = segment_text_color(&plain, level, block, &theme, &on);
+                    if level >= 3 {
+                        // The dark text sits near white, where the sRGB gamut
+                        // can swallow a small chroma shift.
+                        if !theme_is_dark(&theme) {
+                            assert_ne!(with, without, "level {level}");
+                        }
+                    } else {
+                        assert_eq!(with, without, "level {level}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
