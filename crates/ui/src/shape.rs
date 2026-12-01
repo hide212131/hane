@@ -24,6 +24,10 @@ pub(crate) struct WindowShaper {
     zoom: f32,
     /// [`BodyFont::epoch`]; see `font_revision`.
     font_epoch: u64,
+    /// The window's own fallbacks, taken before the body font overrides them.
+    /// Monospace runs use these so code glyphs missing from `ui-monospace` are
+    /// not drawn with the body font's fallback list.
+    monospace_fallbacks: Option<gpui::FontFallbacks>,
 }
 
 impl WindowShaper {
@@ -31,6 +35,7 @@ impl WindowShaper {
     /// shaper measures with exactly the font the body is painted with.
     pub(crate) fn new(window: &Window, zoom: f32, body_font: &BodyFont) -> Self {
         let mut style = window.text_style();
+        let monospace_fallbacks = style.font_fallbacks.clone();
         style.font_family = body_font.font.family.clone();
         style.font_fallbacks = body_font.font.fallbacks.clone();
         style.font_weight = body_font.font.weight;
@@ -39,6 +44,7 @@ impl WindowShaper {
             style,
             zoom,
             font_epoch: body_font.epoch,
+            monospace_fallbacks,
         }
     }
 
@@ -89,6 +95,7 @@ impl WindowShaper {
                 }
                 if inline.monospace {
                     font.family = "ui-monospace".into();
+                    font.fallbacks = self.monospace_fallbacks.clone();
                 }
                 TextRun {
                     len: range.len(),
@@ -484,6 +491,11 @@ mod tests {
                 && run.font.weight == FontWeight::BOLD));
             let code = shaper.runs(line, &range_of("code"));
             assert!(code.iter().all(|run| run.font.family.as_ref() == "ui-monospace"));
+            assert!(
+                code.iter()
+                    .all(|run| run.font.fallbacks == window.text_style().font_fallbacks),
+                "monospace runs must keep the window's default fallbacks"
+            );
         });
     }
 
