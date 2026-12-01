@@ -99,7 +99,9 @@ const DARK_SHADING: [ShadingTarget; 3] = [
     },
     ShadingTarget {
         band_rms: 0.0080,
-        shadow: 0.022,
+        // A wider knee keeps the strong relief out of the tanh plateau, where
+        // the shadows stick to the limit and the band energy drops.
+        shadow: 0.026,
         highlight: 0.002,
     },
 ];
@@ -391,13 +393,22 @@ fn shape_relief(shade: &[f32], gain: f32, target: &ShadingTarget) -> Vec<f32> {
         .collect()
 }
 
-/// The gain that brings the band RMS of the shaped relief to the target. When
-/// the target cannot be reached the largest gain is used.
-fn fit_gain(shade: &[f32], n: usize, scale: f32, target: &ShadingTarget) -> f32 {
+/// The gain that brings the band RMS of the shaped relief to the target. The
+/// band is measured on the field that is actually stored (quantized and
+/// clamped to the budget), not on the ideal float field. When the target cannot
+/// be reached the largest gain is used.
+fn fit_gain(
+    shade: &[f32],
+    n: usize,
+    scale: f32,
+    target: &ShadingTarget,
+    budget: &Budget,
+) -> f32 {
     let (mut low, mut high) = (0.0_f32, 64.0_f32);
     for _ in 0..20 {
         let mid = (low + high) / 2.0;
-        let measured = band_rms(&shape_relief(shade, mid, target), n, scale);
+        let stored = dequantize(&quantize(&shape_relief(shade, mid, target), 1.0, budget));
+        let measured = band_rms(&stored, n, scale);
         if measured < target.band_rms {
             low = mid;
         } else {
@@ -535,7 +546,7 @@ fn generate_dark_delta(key: &TextureKey) -> Vec<i16> {
 
     let height = height_field(n, scale, key.seed());
     let shade = relief_shading(&height, n, scale);
-    let gain = fit_gain(&shade, n, scale, target);
+    let gain = fit_gain(&shade, n, scale, target, &budget);
     let shaped = shape_relief(&shade, gain, target);
 
     // Quantizing and clamping can leave the budget; shrink the whole relief
@@ -1098,6 +1109,31 @@ mod tests {
             let ratio = after / before;
             assert!((0.85..=1.25).contains(&ratio), "{strength:?}: ratio {ratio}");
         }
+    }
+
+    /// Band RMS of the lightness read back from the final BGRA tile at the
+    /// scale factor 2 (768 px tile).
+    fn final_tile_band(strength: PaperTextureStrength) -> f32 {
+        let background = DARK_THEME.editor_background;
+        let base = to_oklab(background)[0];
+        let key = TextureKey::new(true, strength, 2.0);
+        let tile = generate_tile(&key, background);
+        let seen: Vec<f32> = pixels(&tile)
+            .iter()
+            .map(|&rgb| (to_oklab(rgb)[0] - base) as f32)
+            .collect();
+        band_rms(&seen, key.tile_px(), key.scale())
+    }
+
+    #[test]
+    fn final_dark_tile_band_rms_increases_with_strength_and_standard_is_visible() {
+        let [weak, standard, strong] = STRENGTHS.map(final_tile_band);
+        assert!(weak < standard, "weak {weak} standard {standard}");
+        assert!(standard < strong, "standard {standard} strong {strong}");
+        assert!(
+            (0.005..=0.009).contains(&standard),
+            "standard {standard}"
+        );
     }
 
     #[test]
