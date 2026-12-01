@@ -17,6 +17,7 @@ use gpui::{
     Position, RenderImage, Style, Window, point, px, relative,
 };
 use hane_session::PaperTextureStrength;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Logical edge length of one tile.
@@ -422,6 +423,68 @@ fn fit_gain(
     high
 }
 
+// --- Dark chroma mottle --------------------------------------------------
+
+/// The chroma field is stored in steps of 1/4096 per OKLab axis.
+const CHROMA_STEPS: f64 = 4096.0;
+/// Peak chroma difference of the mottle, per weak / standard / strong.
+const CHROMA_PEAK: [f64; 3] = [0.004, 0.007, 0.010];
+/// Hue of the mottle (earth tones) and how far it wanders, in degrees.
+const CHROMA_HUE_CENTER: f64 = 70.0;
+const CHROMA_HUE_SPREAD: f64 = 12.0;
+/// `E[cos(12° * clamp(z / 2, -1, 1))]` for a standard normal `z`: the hue
+/// wander lowers the mean pull along the center hue by about half a percent.
+const COS_SPREAD: f64 = 0.995;
+
+fn chroma_peak(strength: PaperTextureStrength) -> f64 {
+    match strength {
+        PaperTextureStrength::Weak => CHROMA_PEAK[0],
+        PaperTextureStrength::Standard => CHROMA_PEAK[1],
+        PaperTextureStrength::Strong => CHROMA_PEAK[2],
+    }
+}
+
+fn smoothstep(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Warm patches of extra chroma as `(da, db)` in 1/4096 OKLab units, with
+/// patches of about 150-400 px. The patch strength is `0..=peak`; the hue stays
+/// on the warm side. Periodic like every other field.
+fn chroma_field(n: usize, scale: f32, strength: PaperTextureStrength, seed: u64) -> Vec<(i8, i8)> {
+    let patches = normalized(&periodic_blur(
+        &white_noise(n, seed ^ 0x3a3a),
+        n,
+        48.0 * scale,
+    ));
+    let hues = normalized(&periodic_blur(
+        &white_noise(n, seed ^ 0x4b4b),
+        n,
+        64.0 * scale,
+    ));
+    let peak = chroma_peak(strength);
+    patches
+        .iter()
+        .zip(&hues)
+        .map(|(&z1, &z2)| {
+            let u = f64::from(smoothstep((0.5 + z1 / 4.0).clamp(0.0, 1.0)));
+            let magnitude = peak * u;
+            let wander = f64::from((z2 / 2.0).clamp(-1.0, 1.0));
+            let theta = (CHROMA_HUE_CENTER + CHROMA_HUE_SPREAD * wander).to_radians();
+            let step = |value: f64| (value * CHROMA_STEPS).round().clamp(-127.0, 127.0) as i8;
+            (step(magnitude * theta.cos()), step(magnitude * theta.sin()))
+        })
+        .collect()
+}
+
+/// The mean `(a, b)` shift of the chroma field of a dark tile, known without
+/// generating it: `peak * 0.5 * (cos 70°, sin 70°) * COS_SPREAD`.
+pub(crate) fn dark_mean_chroma(strength: PaperTextureStrength) -> [f64; 2] {
+    let theta = CHROMA_HUE_CENTER.to_radians();
+    let pull = chroma_peak(strength) * 0.5 * COS_SPREAD;
+    [pull * theta.cos(), pull * theta.sin()]
+}
+
 /// Short, slightly bent dark fibers (150-200 per tile). They wrap around the
 /// tile edges, so the tile still repeats seamlessly. Values are `<= 0`; a
 /// fiber of depth 1 reaches `-1`.
@@ -636,7 +699,8 @@ pub(crate) fn generate_tile(key: &TextureKey, background: u32) -> TileData {
     let lowest = (budget.min * QUANT_STEPS).ceil() as i16;
     let highest = (budget.max * QUANT_STEPS).floor() as i16;
     if key.dark {
-        return dithered_tile(key, background, &delta, lowest, highest);
+        let chroma = generate_chroma(key);
+        return dithered_tile(key, background, &delta, &chroma);
     }
     // Only a few dozen distinct lightness steps exist, so each color is
     // converted once.
@@ -661,6 +725,11 @@ pub(crate) fn generate_tile(key: &TextureKey, background: u32) -> TileData {
     }
 }
 
+/// The chroma mottle of a dark tile, as `(da, db)` in 1/4096 units.
+fn generate_chroma(key: &TextureKey) -> Vec<(i8, i8)> {
+    chroma_field(key.tile_px(), key.scale(), key.strength, key.seed())
+}
+
 /// Threshold field in `[-0.5, 0.5)` with a high-pass character, so rounding
 /// errors do not clump. Periodic for any `n`.
 fn blue_noise_thresholds(n: usize, seed: u64) -> Vec<f32> {
@@ -680,28 +749,30 @@ fn blue_noise_thresholds(n: usize, seed: u64) -> Vec<f32> {
 /// Encodes a dark tile. Instead of rounding each sRGB channel, the rounding is
 /// dithered with one threshold per pixel (shared by the three channels), so the
 /// result is within one code of the rounded color and the average over a
-/// neighborhood keeps the sub-code lightness of the field.
+/// neighborhood keeps the sub-code lightness of the field. `chroma` is the
+/// per-pixel `(da, db)` shift in 1/4096 units (all zero for no mottle).
 fn dithered_tile(
     key: &TextureKey,
     background: u32,
     delta: &[i16],
-    lowest: i16,
-    highest: i16,
+    chroma: &[(i8, i8)],
 ) -> TileData {
     let n = key.tile_px();
     let thresholds = blue_noise_thresholds(n, key.seed() ^ 0x7777);
     let [lightness, a, b] = to_oklab(background);
-    // Chroma stays at the background's (phase P1), so one real-valued color
-    // exists per lightness step.
-    let table: Vec<[f64; 3]> = (lowest..=highest)
-        .map(|step| {
-            let dl = f64::from(step) / f64::from(QUANT_STEPS);
-            oklab_to_srgb_f((lightness + dl).clamp(0.0, 1.0), a, b)
-        })
-        .collect();
+    // Few distinct (lightness, chroma) triples exist, so each real-valued color
+    // is converted once.
+    let mut table: HashMap<(i16, i8, i8), [f64; 3]> = HashMap::new();
     let mut bgra = Vec::with_capacity(delta.len() * 4);
-    for (&step, &threshold) in delta.iter().zip(&thresholds) {
-        let code = table[(step - lowest) as usize];
+    for ((&step, &(da, db)), &threshold) in delta.iter().zip(chroma).zip(&thresholds) {
+        let code = *table.entry((step, da, db)).or_insert_with(|| {
+            let dl = f64::from(step) / f64::from(QUANT_STEPS);
+            oklab_to_srgb_f(
+                (lightness + dl).clamp(0.0, 1.0),
+                a + f64::from(da) / CHROMA_STEPS,
+                b + f64::from(db) / CHROMA_STEPS,
+            )
+        });
         let encode = |value: f64| (value + 0.5 + f64::from(threshold)).floor().clamp(0.0, 255.0) as u8;
         bgra.extend_from_slice(&[encode(code[2]), encode(code[1]), encode(code[0]), 0xff]);
     }
@@ -1088,14 +1159,74 @@ mod tests {
             let key = key(true, strength);
             let delta = generate_delta(&key);
             let tile = generate_tile(&key, background);
-            for (&step, rgb) in delta.iter().zip(pixels(&tile)) {
-                let rounded =
-                    crate::color::shift_oklab(background, f64::from(step) / 1024.0, 0.0, 0.0);
+            let chroma = generate_chroma(&key);
+            for ((&step, &(da, db)), rgb) in delta.iter().zip(&chroma).zip(pixels(&tile)) {
+                let rounded = crate::color::shift_oklab(
+                    background,
+                    f64::from(step) / 1024.0,
+                    f64::from(da) / CHROMA_STEPS,
+                    f64::from(db) / CHROMA_STEPS,
+                );
                 for shift in [16, 8, 0] {
                     let a = i32::from(((rgb >> shift) & 0xff) as u8);
                     let b = i32::from(((rounded >> shift) & 0xff) as u8);
                     assert!((a - b).abs() <= 1, "{strength:?}: {rgb:06x} vs {rounded:06x}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn chroma_mottle_follows_the_recipe() {
+        for strength in STRENGTHS {
+            let key = key(true, strength);
+            let field = generate_chroma(&key);
+            let peak = chroma_peak(strength);
+            let tolerance = 2.0 / CHROMA_STEPS;
+            let (mut sum_a, mut sum_b) = (0.0_f64, 0.0_f64);
+            let mut max_chroma = 0.0_f64;
+            for &(da, db) in &field {
+                let (da, db) = (f64::from(da) / CHROMA_STEPS, f64::from(db) / CHROMA_STEPS);
+                sum_a += da;
+                sum_b += db;
+                max_chroma = max_chroma.max(da.hypot(db));
+            }
+            assert!(
+                max_chroma <= peak + tolerance,
+                "{strength:?}: max chroma {max_chroma}"
+            );
+            let count = field.len() as f64;
+            let hue = (sum_b / count).atan2(sum_a / count).to_degrees();
+            assert!((58.0..=82.0).contains(&hue), "{strength:?}: hue {hue}");
+            let [mean_a, mean_b] = dark_mean_chroma(strength);
+            assert!(
+                (sum_a / count - mean_a).abs() <= 0.0008,
+                "{strength:?}: a {} vs {mean_a}",
+                sum_a / count
+            );
+            assert!(
+                (sum_b / count - mean_b).abs() <= 0.0008,
+                "{strength:?}: b {} vs {mean_b}",
+                sum_b / count
+            );
+        }
+    }
+
+    #[test]
+    fn chroma_mottle_keeps_the_luminance() {
+        let background = DARK_THEME.editor_background;
+        for strength in STRENGTHS {
+            let key = key(true, strength);
+            let delta = generate_delta(&key);
+            let flat = vec![(0_i8, 0_i8); delta.len()];
+            let plain = pixels(&dithered_tile(&key, background, &delta, &flat));
+            let mottled = pixels(&generate_tile(&key, background));
+            for (&without, &with) in plain.iter().zip(&mottled) {
+                let ratio = luminance(with) / luminance(without);
+                assert!(
+                    (0.97..=1.03).contains(&ratio),
+                    "{strength:?}: {without:06x} -> {with:06x}: {ratio}"
+                );
             }
         }
     }
