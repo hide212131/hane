@@ -94,7 +94,9 @@ const DARK_SHADING: [ShadingTarget; 3] = [
     },
     ShadingTarget {
         band_rms: 0.0065,
-        shadow: 0.018,
+        // A wider knee also lowers the share of the mean offset in the total
+        // RMS, so the standard stays clearly below the strong in amplitude.
+        shadow: 0.022,
         highlight: 0.002,
     },
     ShadingTarget {
