@@ -113,7 +113,7 @@ pub(crate) fn flow_graphemes(text: &str) -> Vec<FlowGrapheme> {
                     || is_line_break(prev)
                     || next >= DIP_MAX_DISTANCE
                     || (next >= DIP_MIN_DISTANCE
-                        && pair_hash(prev, grapheme, SEED_DIP) % DIP_MODULUS == 0);
+                        && pair_hash(prev, grapheme, SEED_DIP).is_multiple_of(DIP_MODULUS));
                 if dip { 0 } else { next }
             }
         };
