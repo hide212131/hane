@@ -865,15 +865,6 @@ impl EditorView {
                             ),
                     )
                     .child(
-                        card("settings-body-font-card")
-                            .child(
-                                div()
-                                    .text_color(rgb(self.theme.quote_foreground))
-                                    .child("本文フォント"),
-                            )
-                            .child(body_font_controls),
-                    )
-                    .child(
                         card("settings-paper-texture-card")
                             .child(paper_texture)
                             .child(
@@ -951,6 +942,15 @@ impl EditorView {
                                     .text_color(rgb(self.theme.quote_foreground))
                                     .child("文書には保存されません。タブの切り替えや再起動で消えます。"),
                             ),
+                    )
+                    .child(
+                        card("settings-body-font-card")
+                            .child(
+                                div()
+                                    .text_color(rgb(self.theme.quote_foreground))
+                                    .child("本文フォント"),
+                            )
+                            .child(body_font_controls),
                     ),
             )
             .child(
