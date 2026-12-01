@@ -71,7 +71,9 @@ impl EditorView {
     /// render sees a new font revision and lays rows out again.
     pub(crate) fn apply_body_font(&mut self, family: &str, cx: &mut Context<Self>) {
         let family = family.trim();
-        if self.settings.body_font_family == family {
+        // A failed earlier save leaves `settings_store_error` set; re-applying
+        // the same family then retries the save instead of returning early.
+        if self.settings.body_font_family == family && self.settings_store_error.is_none() {
             return;
         }
         let names = match &self.font_catalog {
