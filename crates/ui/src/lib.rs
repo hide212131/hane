@@ -8,6 +8,7 @@
 )]
 
 mod actions;
+mod body_font;
 mod capture;
 mod clipboard;
 mod clipboard_image;

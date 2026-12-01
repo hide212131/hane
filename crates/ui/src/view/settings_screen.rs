@@ -56,6 +56,7 @@ impl EditorView {
         self.ai_prompts.begin_settings_session(cx);
         self.network_settings
             .begin_settings_session(&self.settings.network);
+        self.begin_body_font_settings(window, cx);
         self.settings_error = None;
         self.default_folder_error = None;
         self.file_context_menu_generation = self.file_context_menu_generation.wrapping_add(1);
@@ -836,6 +837,7 @@ impl EditorView {
                 .flex_col()
                 .gap_2()
         };
+        let body_font_controls = self.body_font_controls(cx);
         div()
             .flex()
             .flex_col()
@@ -861,6 +863,15 @@ impl EditorView {
                                     .gap_2()
                                     .children(theme_buttons),
                             ),
+                    )
+                    .child(
+                        card("settings-body-font-card")
+                            .child(
+                                div()
+                                    .text_color(rgb(self.theme.quote_foreground))
+                                    .child("本文フォント"),
+                            )
+                            .child(body_font_controls),
                     )
                     .child(
                         card("settings-paper-texture-card")

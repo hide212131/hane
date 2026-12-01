@@ -547,7 +547,7 @@ mod tests {
         window: &Window,
         offset: SourceOffset,
     ) -> Result<MeasuredRow, String> {
-        let shaper = crate::shape::WindowShaper::new(window, view.zoom);
+        let shaper = view.body_shaper(window);
         let document = view.editor().document();
         let index = view.current_index().ok_or("no current block index")?;
         let block = index

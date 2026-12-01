@@ -236,6 +236,10 @@ pub struct Settings {
     /// (`drying_ink_gloss` key, Issue #804). Display only. A missing or invalid
     /// value means `true`.
     pub drying_ink_gloss: bool,
+    /// The body font family the user asked for (`body_font_family` key, Issue
+    /// #804). Stored exactly as typed; empty (or missing) means the system
+    /// default. Display only.
+    pub body_font_family: String,
     /// How long the ink takes to dry (`drying_ink_speed` key).
     pub drying_ink_speed: DryingInkSpeed,
     /// How strongly the ink and band stand out (`drying_ink_strength` key).
@@ -283,6 +287,7 @@ impl Default for Settings {
             drying_ink_band: true,
             drying_ink_soak: true,
             drying_ink_gloss: true,
+            body_font_family: String::new(),
             drying_ink_speed: DryingInkSpeed::default(),
             drying_ink_strength: DryingInkStrength::default(),
             paper_texture: true,
@@ -703,6 +708,11 @@ impl SettingsRepository for FileStateStore {
             "voice_document_context={}\n",
             settings.voice_document_context
         ));
+        if !settings.body_font_family.is_empty() {
+            contents.push_str("body_font_family=");
+            contents.push_str(&escape_line(&settings.body_font_family));
+            contents.push('\n');
+        }
         if let Some(folder) = &settings.default_folder {
             contents.push_str("default_folder=");
             contents.push_str(&escape_line(&folder.to_string_lossy()));
@@ -758,6 +768,8 @@ fn settings_from_read(read: io::Result<String>) -> Settings {
                     settings.drying_ink_soak = value != "false";
                 } else if let Some(value) = line.strip_prefix("drying_ink_gloss=") {
                     settings.drying_ink_gloss = value != "false";
+                } else if let Some(value) = line.strip_prefix("body_font_family=") {
+                    settings.body_font_family = unescape_line(value);
                 } else if let Some(value) = line.strip_prefix("drying_ink_speed=") {
                     settings.drying_ink_speed = DryingInkSpeed::parse(value);
                 } else if let Some(value) = line.strip_prefix("drying_ink_strength=") {
@@ -1140,6 +1152,7 @@ mod tests {
             drying_ink_band: false,
             drying_ink_soak: false,
             drying_ink_gloss: false,
+            body_font_family: "Klee One".to_owned(),
             drying_ink_speed: DryingInkSpeed::Slow,
             drying_ink_strength: DryingInkStrength::Strong,
             paper_texture: true,
@@ -1361,6 +1374,7 @@ mod tests {
                     drying_ink_band: true,
                     drying_ink_soak: true,
                     drying_ink_gloss: true,
+                    body_font_family: String::new(),
                     drying_ink_speed: DryingInkSpeed::Standard,
                     drying_ink_strength: DryingInkStrength::Standard,
                     paper_texture: false,
@@ -1567,6 +1581,26 @@ mod tests {
             assert!(loaded.drying_ink_gloss, "value {value:?}");
         }
         assert!(!load_after_writing("drying_ink_gloss=false\n").drying_ink_gloss);
+    }
+
+    #[test]
+    fn body_font_family_round_trips_and_defaults_to_the_system_font() {
+        let root = temporary_directory("state-body-font-family-round-trip");
+        let store = FileStateStore::at(&root);
+        for family in ["", "Klee One", "クレー One", "Name=with\nnewline\\"] {
+            let settings = Settings {
+                body_font_family: family.to_owned(),
+                ..Settings::default()
+            };
+            SettingsRepository::store(&store, &settings).unwrap();
+            let loaded = SettingsRepository::load(&FileStateStore::at(&root));
+            assert_eq!(loaded.body_font_family, family);
+            assert_eq!(loaded, settings);
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(Settings::default().body_font_family, "");
+        assert_eq!(load_after_writing("autosave=false\n").body_font_family, "");
+        assert_eq!(load_after_writing("body_font_family=\n").body_font_family, "");
     }
 
     #[test]

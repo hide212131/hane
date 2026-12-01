@@ -135,7 +135,7 @@ impl EditorView {
             let heights = HeightIndex::new(self.item_heights());
             self.install_heights(Granularity::Blocks, heights);
         }
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         let font_revision = shaper.font_revision();
         if font_revision != self.layout_font_revision {
             // `VisualLine::estimated_height` is part of the presentation, not
@@ -514,6 +514,9 @@ impl EditorView {
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
+                // The same font the shaper measures with (`body_shaper`);
+                // code spans override it with `ui-monospace` below.
+                .font(self.body_font.font.clone())
                 // Leaving the body (or the window, or being covered by other
                 // UI) drops the link emphasis.
                 .on_hover(cx.listener(|view, hovered: &bool, _, cx| {

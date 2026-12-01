@@ -569,7 +569,7 @@ mod tests {
     ) -> (f32, f32) {
         cx.update(|window, app| {
             let view = view.read(app);
-            let shaper = WindowShaper::new(window, view.zoom);
+            let shaper = view.body_shaper(window);
             let (block_id, visual_line) = *view.line_owners.get(&line).expect("line is rendered");
             let visual = view.block_cache.get(&block_id).expect("block is cached");
             let layout = &view.layout_cache.get(&block_id).expect("layout is cached").layout;
@@ -603,7 +603,7 @@ mod tests {
     ) -> f32 {
         cx.update(|window, app| {
             let view = view.read(app);
-            let shaper = WindowShaper::new(window, view.zoom);
+            let shaper = view.body_shaper(window);
             let (block_id, visual_line) = *view.line_owners.get(&line).expect("line is rendered");
             let visual = view.block_cache.get(&block_id).expect("block is cached");
             let layout = &view.layout_cache.get(&block_id).expect("layout is cached").layout;

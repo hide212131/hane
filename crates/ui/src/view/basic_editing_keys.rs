@@ -647,7 +647,7 @@ mod tests {
     fn full_paragraph_y(view: &TestView, cx: &mut TestCx, offsets: &[usize]) -> Vec<f32> {
         cx.update(|window, app| {
             view.update(app, |view, _| {
-                let shaper = WindowShaper::new(window, view.zoom);
+                let shaper = view.body_shaper(window);
                 let granularity = view.granularity;
                 let index = view
                     .current_index()

@@ -20,6 +20,17 @@ impl EditorView {
         let theme = DEFAULT_THEME;
         let settings = stores.settings().load();
         let recent = stores.recent_files().load();
+        // Enumerating the installed families is only paid for when the user
+        // picked a body font; the settings screen fetches it otherwise.
+        let (body_font, font_catalog) = if settings.body_font_family.trim().is_empty() {
+            (crate::body_font::BodyFont::default(), None)
+        } else {
+            let names = cx.text_system().all_font_names();
+            (
+                crate::body_font::resolve_body_font(&settings.body_font_family, &names, 0),
+                Some(Arc::new(names)),
+            )
+        };
         let heights = HeightIndex::new(std::iter::repeat_n(
             theme.line_height,
             sessions.active().editor().document().line_count(),
@@ -268,6 +279,10 @@ impl EditorView {
             main_column_left: 0.0,
             layout_font_revision: 0,
             zoom: 1.0,
+            body_font,
+            font_catalog,
+            body_font_input: None,
+            _body_font_input_subscription: None,
             raw_zoom: 1.0,
             wheel_zoom_animation: None,
             scroll_inertia: None,
