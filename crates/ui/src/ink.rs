@@ -10,7 +10,8 @@
     reason = "the band, boundary and tuning APIs are wired in phase P3"
 )]
 
-use crate::color::{from_oklab, shift_lightness, to_oklab};
+use crate::color::{from_oklab, shift_ab, shift_lightness, to_oklab};
+use crate::ink_flow::FlowCache;
 use crate::paper_texture::dark_mean_chroma;
 use hane_document::{Revision, RevisionDelta, RopeBuffer, SourceRange, TextBuffer};
 use hane_session::{DryingInkStrength, PaperTextureStrength, SessionId};
@@ -49,6 +50,11 @@ pub(crate) struct InkParams {
     /// The paper texture strength when the texture is on (Issue #803); the
     /// soak color follows the texture's mean chroma in dark themes.
     pub(crate) paper: Option<PaperTextureStrength>,
+    /// OKLab chroma of the wet gloss at level 4 (Issue #804, phase B1); 0 when
+    /// the gloss is off.
+    pub(crate) gloss_chroma: f32,
+    /// Whether dry text gets the ink-flow lightness (Issue #804, phase B3).
+    pub(crate) flow: bool,
 }
 
 impl Default for InkParams {
@@ -61,6 +67,8 @@ impl Default for InkParams {
             soak_enabled: true,
             strength: DryingInkStrength::Standard,
             paper: None,
+            gloss_chroma: DryingInkStrength::Standard.gloss_chroma(),
+            flow: false,
         }
     }
 }
@@ -99,6 +107,9 @@ pub(crate) struct InkFrame {
     /// Band range with its opacity in `(0, 1]`.
     pub(crate) band: Option<(SourceRange, f32)>,
     pub(crate) params: InkParams,
+    /// Ink flow of source lines, shared by every row of the frame. The view
+    /// swaps in its own cache, which is cleared with the block layout cache.
+    pub(crate) flow: FlowCache,
 }
 
 #[derive(Clone, Debug)]
@@ -371,6 +382,7 @@ impl InkLedger {
             wet,
             band,
             params: *params,
+            flow: FlowCache::default(),
         }
     }
 
@@ -498,6 +510,26 @@ pub(crate) fn ink_color(base: u32, level: u8, delta_l: f32, dark: bool) -> u32 {
     let direction = if dark { DARK_DELTA_L_FACTOR } else { -1.0 };
     let amount = direction * f64::from(delta_l) * f64::from(level) / f64::from(WET_LEVELS);
     shift_lightness(base, amount)
+}
+
+/// OKLab hue angle of the wet gloss: a cool direction.
+const GLOSS_HUE_DEGREES: f64 = 250.0;
+
+/// Wet gloss (Issue #804, phase B1): shifts only OKLab `(a, b)` of `color` toward
+/// a cool hue, keeping lightness. The amount is `chroma` at level 4, half of it
+/// at level 3, and nothing otherwise (in which case `color` is returned as is).
+pub(crate) fn gloss_color(color: u32, level: u8, chroma: f32) -> u32 {
+    let factor = match level {
+        4 => 1.0,
+        3 => 0.5,
+        _ => return color,
+    };
+    let amount = f64::from(chroma) * factor;
+    if amount <= 0.0 {
+        return color;
+    }
+    let hue = GLOSS_HUE_DEGREES.to_radians();
+    shift_ab(color, amount * hue.cos(), amount * hue.sin())
 }
 
 /// Band background (3.7): the editor background moved toward the text side.
@@ -1314,6 +1346,61 @@ mod tests {
         assert!(da <= 0.005 && db <= 0.005);
     }
 
+    fn oklab_chroma(color: u32) -> f64 {
+        let lab = to_oklab(color);
+        lab[1].hypot(lab[2])
+    }
+
+    #[test]
+    fn gloss_color_shifts_only_ab_at_levels_four_and_three() {
+        for (theme, dark) in [(DEFAULT_THEME, false), (DARK_THEME, true)] {
+            for strength in [
+                DryingInkStrength::Weak,
+                DryingInkStrength::Standard,
+                DryingInkStrength::Strong,
+            ] {
+                let chroma = strength.gloss_chroma();
+                for base_color in [theme.foreground, theme.quote_foreground] {
+                    for level in [4_u8, 3] {
+                        let inked = ink_color(base_color, level, strength.delta_l(), dark);
+                        let glossed = gloss_color(inked, level, chroma);
+                        let (before, after) = (to_oklab(inked), to_oklab(glossed));
+                        assert!((before[0] - after[0]).abs() <= 0.005);
+                        // Near white the sRGB gamut collapses to neutral, so the
+                        // exact amount is only checked below that.
+                        if before[0] < 0.95 {
+                            let amount = f64::from(chroma) * if level == 4 { 1.0 } else { 0.5 };
+                            let moved = (after[1] - before[1]).hypot(after[2] - before[2]);
+                            assert!(
+                                (moved - amount).abs() <= 0.006,
+                                "{base_color:06x} level {level}: moved {moved} vs {amount}"
+                            );
+                            // Cool direction: b goes negative.
+                            assert!(after[2] <= before[2] + 0.001);
+                        }
+                        assert!(oklab_chroma(glossed) <= 0.03);
+                        let link = to_oklab(theme.link_foreground);
+                        let distance = (after[1] - link[1]).hypot(after[2] - link[2]);
+                        assert!(distance.hypot(after[0] - link[0]) >= 0.08);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gloss_color_is_identity_below_level_three_or_when_off() {
+        for (theme, dark) in [(DEFAULT_THEME, false), (DARK_THEME, true)] {
+            for level in 0..=2_u8 {
+                assert_eq!(gloss_color(theme.foreground, level, 0.02), theme.foreground);
+            }
+            for level in 0..=4_u8 {
+                let inked = ink_color(theme.foreground, level, 0.04, dark);
+                assert_eq!(gloss_color(inked, level, 0.0), inked);
+            }
+        }
+    }
+
     #[test]
     fn ink_color_level_zero_is_exact_in_dark() {
         assert_eq!(ink_color(0xe8e5df, 0, 0.04, true), 0xe8e5df);
@@ -1545,6 +1632,59 @@ mod tests {
                             assert!(contrast >= 4.5, "{label}: {token:06x} contrast {contrast}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Issue #804, phase B3: the contrast cap of every ink-flow token is the most
+    /// the flow may move it on the worst background (the darkest texture pixel in
+    /// a light theme, the brightest in a dark one, under the deepest soak and band
+    /// a dry stretch can sit in) without dropping below 4.5.
+    #[test]
+    fn flow_fade_caps_keep_every_token_readable() {
+        use crate::ink_flow::{FlowToken, flow_cap, flow_color};
+        // The search stops at the flow's own largest shift (0.033).
+        const SEARCH_MAX_MILLI: u8 = 33;
+        // How far under the largest readable shift a cap may sit.
+        const SLACK_MILLI: u8 = 12;
+        for (theme, dark) in [(DEFAULT_THEME, false), (DARK_THEME, true)] {
+            let texture = worst_texture_pixel(&theme, dark);
+            let mut worst_y = channel_luminance(rgb_channels(texture));
+            for strength in STRENGTHS {
+                let (light_depth, dark_depth) = strength.soak_depth();
+                let depth = if dark { dark_depth } else { light_depth };
+                let soak = soak_color(theme.editor_background, depth);
+                for band in [0.0, 1.0] {
+                    let alpha = soak_alpha(0, band, strength, dark);
+                    let y = channel_luminance(blend(texture, soak, alpha));
+                    worst_y = if dark { worst_y.max(y) } else { worst_y.min(y) };
+                }
+            }
+            let contrast = |color: u32| {
+                let t = channel_luminance(rgb_channels(color));
+                (t.max(worst_y) + 0.05) / (t.min(worst_y) + 0.05)
+            };
+            for (token, base) in [
+                (FlowToken::Foreground, theme.foreground),
+                (FlowToken::Quote, theme.quote_foreground),
+            ] {
+                let cap = flow_cap(token, dark);
+                let mut readable = 0;
+                while readable < SEARCH_MAX_MILLI
+                    && contrast(flow_color(base, readable + 1, dark)) >= 4.5
+                {
+                    readable += 1;
+                }
+                let label = format!("dark={dark} {token:?}");
+                assert!(contrast(base) >= 4.5, "{label}: base");
+                assert!(cap <= readable, "{label}: cap {cap} > readable {readable}");
+                assert!(
+                    readable - cap <= SLACK_MILLI,
+                    "{label}: cap {cap} is far below readable {readable}"
+                );
+                for milli in 0..=cap {
+                    assert!(contrast(flow_color(base, milli, dark)) >= 4.5, "{label}: {milli}");
                 }
             }
         }

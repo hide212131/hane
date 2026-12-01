@@ -103,7 +103,7 @@ impl EditorView {
         }
         let (x, y) = (f32::from(event.position.x), f32::from(event.position.y));
         self.link_hover.pointer = Some((x, y));
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         let next = self.resolve_link_hover(line, fragment, x, y, &shaper);
         self.set_hovered_link(next, cx);
     }

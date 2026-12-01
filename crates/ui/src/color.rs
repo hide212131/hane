@@ -1,5 +1,13 @@
 //! Color math shared by the drying ink and the paper texture: sRGB <-> OKLab
-//! conversion and lightness-only shifts.
+//! conversion and lightness-only shifts, plus the splitmix finalizer both the
+//! texture noise and the ink flow hash with.
+
+/// splitmix64 finalizer: a stable, version-independent bit mixer.
+pub(crate) fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
 fn srgb_to_linear(channel: u32) -> f64 {
     let value = f64::from(channel & 0xff) / 255.0;
@@ -84,9 +92,31 @@ pub(crate) fn shift_lightness(rgb: u32, delta: f64) -> u32 {
     from_oklab((lightness + delta).clamp(0.0, 1.0), a, b)
 }
 
+/// Shifts only the OKLab `(a, b)` of `rgb`, keeping its lightness. Colors
+/// outside the sRGB gamut are handled by [`from_oklab`].
+pub(crate) fn shift_ab(rgb: u32, da: f64, db: f64) -> u32 {
+    let [lightness, a, b] = to_oklab(rgb);
+    from_oklab(lightness, a + da, b + db)
+}
+
 /// Shifts lightness and both chroma axes of `rgb` in OKLab.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn shift_oklab(rgb: u32, dl: f64, da: f64, db: f64) -> u32 {
     let [lightness, a, b] = to_oklab(rgb);
     from_oklab((lightness + dl).clamp(0.0, 1.0), a + da, b + db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_ab_keeps_lightness_and_moves_chroma_axes() {
+        let base = 0x808080_u32;
+        let shifted = shift_ab(base, -0.01, 0.01);
+        let (before, after) = (to_oklab(base), to_oklab(shifted));
+        assert!((before[0] - after[0]).abs() <= 0.005);
+        assert!((after[1] + 0.01).abs() <= 0.005);
+        assert!((after[2] - 0.01).abs() <= 0.005);
+    }
 }

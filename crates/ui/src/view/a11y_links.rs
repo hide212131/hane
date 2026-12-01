@@ -177,7 +177,7 @@ impl EditorView {
         if !window.is_a11y_active() {
             return None;
         }
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         Some(self.build_a11y_frame(
             &shaper,
             f64::from(window.scale_factor()),

@@ -106,6 +106,7 @@ use app_update::{SaveStart, TrackedSaveResult, UpdateSaveBatch};
 mod ai_settings;
 mod background_parse;
 mod basic_editing_keys;
+mod body_font_settings;
 mod clipboard;
 mod content_search;
 mod document_find;
@@ -1205,6 +1206,8 @@ pub struct EditorView {
     /// frames so scrolling back, or typing in another block, does not re-shape
     /// text that has not changed.
     layout_cache: HashMap<BlockId, LayoutCacheEntry>,
+    /// Ink flow per source line (content-keyed); lives with `layout_cache`.
+    flow_cache: crate::ink_flow::FlowCache,
     /// Width of the text column the rows were laid out for. A change to it
     /// invalidates every layout, which is why it is recorded rather than
     /// recomputed.
@@ -1223,6 +1226,15 @@ pub struct EditorView {
     /// and soft-wrap width (issue #228). Clamped to `MIN_ZOOM..=MAX_ZOOM` and
     /// snapped to exactly 1.0 near it by `clamp_and_snap_zoom`.
     zoom: f32,
+    /// The resolved body font (Issue #804). The one value both the shaper and
+    /// the painted `editor-body` element use.
+    body_font: crate::body_font::BodyFont,
+    /// Installed family names, fetched when the settings screen opens (and at
+    /// startup when a body font is set). `None` until first fetched.
+    font_catalog: Option<Arc<Vec<String>>>,
+    /// The body font input of the settings screen, created on first open.
+    body_font_input: Option<gpui::Entity<gpui_component::input::InputState>>,
+    _body_font_input_subscription: Option<Subscription>,
     /// The unsnapped zoom level accumulated from the current gesture stream.
     /// `zoom` is the effective display value and may stay at 1.0 while this
     /// crosses the snap band; keeping the raw value prevents small deltas from
@@ -2688,6 +2700,7 @@ impl EditorView {
         self.block_cache.clear();
         self.line_owners.clear();
         self.layout_cache.clear();
+        self.flow_cache.clear();
         self.caret_geometry = None;
         self.pending_caret_visibility_after_layout = false;
         self.cancel_center_caret();
@@ -3867,10 +3880,17 @@ impl EditorView {
         self.install_heights(granularity, heights);
     }
 
+    /// The one way to build a shaper: every measurement uses the same body
+    /// font the `editor-body` element paints with (Issue #804).
+    pub(crate) fn body_shaper(&self, window: &Window) -> WindowShaper {
+        WindowShaper::new(window, self.zoom, &self.body_font)
+    }
+
     fn invalidate_layout_font_revision(&mut self, font_revision: u64) {
         self.layout_font_revision = font_revision;
         self.block_cache.clear();
         self.layout_cache.clear();
+        self.flow_cache.clear();
         if self.wheel_zoom_animation.is_none() {
             self.rebuild_height_estimates();
         }
@@ -3896,7 +3916,7 @@ impl EditorView {
         window_y: f32,
         window: &Window,
     ) -> Option<SourceOffset> {
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         self.row_hit_at_window_point(line, fragment, window_x, window_y, &shaper)
             .map(|hit| hit.offset)
     }
@@ -4030,7 +4050,7 @@ impl EditorView {
         if self.click_diagram_row(line, cx) {
             return;
         }
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         // An inactive task checkbox is a control: a plain left press on it is
         // one toggle and is consumed here, so it neither moves the caret nor
         // starts a drag.
@@ -4258,7 +4278,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         if self.move_vertical_by_layout(down, extend, &shaper) {
             self.after_input(cx);
         } else if down {
@@ -4487,7 +4507,7 @@ impl EditorView {
     ) {
         /// Safety stop for a page made of pathologically short rows.
         const MAX_PAGE_ROWS: usize = 4_096;
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         let page = (self.viewport_height - self.line_height()).max(self.line_height());
         // Distance is accumulated from each adjacent-row step: absolute Ys of
         // separate partial layouts do not share an origin.
@@ -4591,7 +4611,7 @@ impl EditorView {
     /// Scrolls so the caret's row sits in the vertical middle of the viewport,
     /// clamped to the document's scroll range. Caret and selection unchanged.
     pub(crate) fn center_cursor_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shaper = WindowShaper::new(window, self.zoom);
+        let shaper = self.body_shaper(window);
         let Some((top, height)) = self.resolved_row_bounds(self.editor().selection().active, &shaper)
         else {
             return;
@@ -8450,7 +8470,7 @@ mod tests {
     ) -> a11y_links::A11yDocumentFrame {
         cx.update(|window, app| {
             view.update(app, |view, _| {
-                let shaper = WindowShaper::new(window, view.zoom);
+                let shaper = view.body_shaper(window);
                 view.build_a11y_frame(
                     &shaper,
                     f64::from(window.scale_factor()),
@@ -21828,7 +21848,7 @@ mod tests {
         cx.update(|window, app| {
             view.read_with(app, |editor_view, _| {
                 let visual = editor_view.rendered_line(line).expect("line rendered");
-                let shaper = WindowShaper::new(window, editor_view.zoom);
+                let shaper = editor_view.body_shaper(window);
                 let expected = source_offset_for_visual_position(
                     editor_view.editor(),
                     line,

@@ -7,14 +7,15 @@
     reason = "line rendering keeps GPUI-facing arguments and run assembly together"
 )]
 
-use crate::ink::{InkFrame, band_color, ink_color, soak_alpha, soak_color_on};
+use crate::ink::{InkFrame, band_color, gloss_color, ink_color, soak_alpha, soak_color_on};
+use crate::ink_flow::{FlowToken, flow_cap, flow_color};
 use crate::input_mode::KeyboardInputMode;
 use crate::mermaid::DiagramPaint;
 use crate::ranges::partition;
 use crate::theme::Theme;
 use gpui::{
-    Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, Styled,
-    StyledImage, Rgba, div, img, prelude::FluentBuilder, px, relative, rgb, rgba,
+    Div, FontWeight, HighlightStyle, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    Styled, StyledImage, StyledText, Rgba, div, img, prelude::FluentBuilder, px, relative, rgb, rgba,
 };
 use hane_document::{Bias, LineId, SourceOffset, SourceRange, TextBuffer};
 use hane_editor::Editor;
@@ -1373,30 +1374,171 @@ fn theme_is_dark(theme: &Theme) -> bool {
     luminance.cbrt() < 0.5
 }
 
-/// The color a segment's text takes while its ink is wet, or `None` when the
-/// segment keeps the color it already has: dry text, a document-find match and
-/// the IME composition are never recolored. The base is the color the segment
-/// would otherwise be painted in, in the renderer's own priority order.
-fn segment_ink_color(
+/// The single place that decides a segment's text color beyond the renderer's
+/// default, or `None` when the segment keeps the color it already has. A
+/// document-find match and the IME composition are never recolored. The base is
+/// the color the segment would otherwise be painted in, in the renderer's own
+/// priority order (link > syntax tone > quote > foreground). Then, in order:
+/// wet ink (`level >= 1`) moves the lightness, and the wet gloss tints plain
+/// and quote text only. Dry text goes through `dry_text_color`.
+fn segment_text_color(
     segment: &LineSegment,
     level: u8,
     display: BlockDisplay,
     theme: &Theme,
     params: &crate::ink::InkParams,
 ) -> Option<u32> {
-    if level == 0 || segment.find_match || segment.marked {
+    if segment.find_match || segment.marked {
         return None;
     }
-    let base = if segment.display.link_color {
-        link_text_color(*theme, segment.link_hover)
-    } else if let Some(tone) = segment_syntax_tone(segment) {
-        syntax_tone_color(theme, tone)
-    } else if display.tint == BlockTint::Muted {
-        theme.quote_foreground
+    let (base, token) = segment_base(segment, display, theme);
+    let glossable = token.is_some();
+    if level == 0 {
+        let color = dry_text_color(base);
+        return (color != base).then_some(color);
+    }
+    let inked = ink_color(base, level, params.delta_l, theme_is_dark(theme));
+    Some(if glossable {
+        gloss_color(inked, level, params.gloss_chroma)
     } else {
-        theme.foreground
+        inked
+    })
+}
+
+/// Hook for the color of dry text. It leaves the color unchanged: the ink flow
+/// recolors stretches inside a segment, so it goes through
+/// [`segment_flow_colors`] instead.
+fn dry_text_color(base: u32) -> u32 {
+    base
+}
+
+/// The color a segment would be painted in, in the renderer's own priority order
+/// (link > syntax tone > quote > foreground), and the flow token when that color
+/// is plain text or a quote (so the gloss and the ink flow may touch it).
+fn segment_base(
+    segment: &LineSegment,
+    display: BlockDisplay,
+    theme: &Theme,
+) -> (u32, Option<FlowToken>) {
+    if segment.display.link_color {
+        (link_text_color(*theme, segment.link_hover), None)
+    } else if let Some(tone) = segment_syntax_tone(segment) {
+        (syntax_tone_color(theme, tone), None)
+    } else if display.tint == BlockTint::Muted {
+        (theme.quote_foreground, Some(FlowToken::Quote))
+    } else {
+        (theme.foreground, Some(FlowToken::Foreground))
+    }
+}
+
+/// This row's ink flow in visual coordinates: `(range, thousandths of lightness)`
+/// for every stretch of body text that has a flow. The flow is computed from the
+/// source line's graphemes (so disclosure and display mode do not move it) and
+/// projected onto the row like [`row_ink_visuals`]; a grapheme on hidden markup
+/// has no visual range and is dropped. Headings, tables, code and everything
+/// that is not plain body text have none.
+fn row_flow_runs(
+    editor: &Editor,
+    block: &VisualBlock,
+    layout: &BlockLayout,
+    row_index: usize,
+    ink: &InkFrame,
+) -> Vec<(Range<usize>, u8)> {
+    if !ink.params.flow {
+        return Vec::new();
+    }
+    let Some(row) = layout.lines.get(row_index) else {
+        return Vec::new();
     };
-    Some(ink_color(base, level, params.delta_l, theme_is_dark(theme)))
+    let Some(line) = block.lines.get(row.line) else {
+        return Vec::new();
+    };
+    if !matches!(
+        line.kind,
+        BlockKind::Paragraph | BlockKind::Quote | BlockKind::ListItem
+    ) {
+        return Vec::new();
+    }
+    let Ok(source) = editor.document().text(line.source_range) else {
+        return Vec::new();
+    };
+    let origin = line.source_range.start.0;
+    let mut runs: Vec<(Range<usize>, u8)> = Vec::new();
+    for grapheme in ink.flow.graphemes(&source).iter() {
+        if grapheme.milli == 0 {
+            continue;
+        }
+        let start = origin + grapheme.range.start;
+        let end = origin + grapheme.range.end;
+        if end <= row.source_range.start.0 || start >= row.source_range.end.0 {
+            continue;
+        }
+        let Some(visual) = layout.visual_range_on_row(block, row_index, SourceRange::new(start, end))
+        else {
+            continue;
+        };
+        match runs.last_mut() {
+            Some((last, milli)) if *milli == grapheme.milli && last.end == visual.start => {
+                last.end = visual.end;
+            }
+            _ => runs.push((visual, grapheme.milli)),
+        }
+    }
+    runs
+}
+
+/// The ink flow of one segment: colors for stretches of its text, as
+/// `(range within `text`, color)`. Empty (the segment keeps one color) unless the
+/// segment is dry plain or quote text that is not selected, a find match, the IME
+/// composition or monospace. Each shift is held to the token's contrast cap
+/// ([`flow_cap`]), and a token with cap 0 gets none.
+fn segment_flow_colors(
+    segment: &LineSegment,
+    level: u8,
+    display: BlockDisplay,
+    theme: &Theme,
+    params: &crate::ink::InkParams,
+    flow_runs: &[(Range<usize>, u8)],
+    text: &str,
+) -> Vec<(Range<usize>, u32)> {
+    if !params.flow
+        || level != 0
+        || flow_runs.is_empty()
+        || segment.find_match
+        || segment.marked
+        || segment.selected
+        || segment.display.monospace
+    {
+        return Vec::new();
+    }
+    let (base, Some(token)) = segment_base(segment, display, theme) else {
+        return Vec::new();
+    };
+    let dark = theme_is_dark(theme);
+    let cap = flow_cap(token, dark);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let visual = &segment.visual_range;
+    let first = flow_runs.partition_point(|(range, _)| range.end <= visual.start);
+    let mut colors = Vec::new();
+    for (range, milli) in &flow_runs[first..] {
+        if range.start >= visual.end {
+            break;
+        }
+        let start = range.start.max(visual.start) - visual.start;
+        let end = range.end.min(visual.end) - visual.start;
+        let milli = (*milli).min(cap);
+        if start >= end
+            || milli == 0
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
+        }
+        colors.push((start..end, flow_color(base, milli, dark)));
+    }
+    colors
 }
 
 /// One row of a block: the text that fits on it, with the caret, selection and
@@ -1642,6 +1784,7 @@ pub(crate) fn row_element(
         row_find_match_visuals(block, layout, row_index, find_matches, find_current_match);
     let hover_visuals = link_hover_visuals(line, link_hover);
     let ink_visuals = row_ink_visuals(block, layout, row_index, ink);
+    let flow_runs = row_flow_runs(editor, block, layout, row_index, ink);
     let band_visual = row_band_visual(block, layout, row_index, ink);
     let ink_edges = ink_split_edges(&ink_visuals, band_visual.as_ref());
     // The soak layer: soft patches under the first segment. With it on, the
@@ -1715,6 +1858,17 @@ pub(crate) fn row_element(
                 band_visual.as_ref(),
                 &ink.params,
             );
+            let segment_level = ink_level_for(&segment.visual_range, &ink_visuals);
+            let segment_text = &line.visual_text[segment.visual_range.clone()];
+            let flow_colors = segment_flow_colors(
+                segment,
+                segment_level,
+                display,
+                &theme,
+                &ink.params,
+                &flow_runs,
+                segment_text,
+            );
             elements.push(
                 div()
                     // Selection wins outright over a match highlight when
@@ -1766,16 +1920,32 @@ pub(crate) fn row_element(
                     })
                     // Last, so wet ink overrides the final color of the stretch.
                     .when_some(
-                        segment_ink_color(
+                        segment_text_color(
                             segment,
-                            ink_level_for(&segment.visual_range, &ink_visuals),
+                            segment_level,
                             display,
                             &theme,
                             &ink.params,
                         ),
                         |element, color| element.text_color(rgb(color)),
                     )
-                    .child(line.visual_text[segment.visual_range.clone()].to_owned())
+                    // The ink flow recolors stretches of the text only, so the
+                    // segment, its layout and its caret stay as they are.
+                    .child(if flow_colors.is_empty() {
+                        segment_text.to_owned().into_any_element()
+                    } else {
+                        StyledText::new(segment_text.to_owned())
+                            .with_highlights(flow_colors.into_iter().map(|(range, color)| {
+                                (
+                                    range,
+                                    HighlightStyle {
+                                        color: Some(rgb(color).into()),
+                                        ..HighlightStyle::default()
+                                    },
+                                )
+                            }))
+                            .into_any_element()
+                    })
                     .into_any_element(),
             );
         }
@@ -2076,7 +2246,7 @@ fn table_row_element(
                                     .debug_selector(move || selector.clone())
                             })
                             .when_some(
-                                segment_ink_color(
+                                segment_text_color(
                                     &segment,
                                     ink_level_for(&segment.visual_range, &fragment_ink),
                                     display,
@@ -2819,16 +2989,16 @@ mod tests {
     }
 
     #[test]
-    fn wet_ink_recolors_plain_text_but_not_matches_or_composition() {
+    fn segment_text_color_recolors_plain_text_but_not_matches_or_composition() {
         use crate::theme::{DARK_THEME, DEFAULT_THEME};
         let params = crate::ink::InkParams::default();
         let display = BlockDisplay::default();
         let plain = plain_segment();
-        let wet = segment_ink_color(&plain, 4, display, &DEFAULT_THEME, &params)
+        let wet = segment_text_color(&plain, 4, display, &DEFAULT_THEME, &params)
             .expect("wet text is recolored");
         assert_ne!(wet, DEFAULT_THEME.foreground);
         assert_eq!(
-            segment_ink_color(&plain, 0, display, &DEFAULT_THEME, &params),
+            segment_text_color(&plain, 0, display, &DEFAULT_THEME, &params),
             None
         );
         let matched = LineSegment {
@@ -2836,7 +3006,7 @@ mod tests {
             ..plain_segment()
         };
         assert_eq!(
-            segment_ink_color(&matched, 4, display, &DEFAULT_THEME, &params),
+            segment_text_color(&matched, 4, display, &DEFAULT_THEME, &params),
             None
         );
         let composing = LineSegment {
@@ -2844,11 +3014,162 @@ mod tests {
             ..plain_segment()
         };
         assert_eq!(
-            segment_ink_color(&composing, 4, display, &DEFAULT_THEME, &params),
+            segment_text_color(&composing, 4, display, &DEFAULT_THEME, &params),
             None
         );
         assert!(!theme_is_dark(&DEFAULT_THEME));
         assert!(theme_is_dark(&DARK_THEME));
+    }
+
+    #[test]
+    fn segment_text_color_gloss_applies_to_plain_and_quote_only() {
+        use crate::theme::{DARK_THEME, DEFAULT_THEME};
+        let display = BlockDisplay::default();
+        let quote = BlockDisplay {
+            tint: BlockTint::Muted,
+            ..BlockDisplay::default()
+        };
+        let on = crate::ink::InkParams::default();
+        let off = crate::ink::InkParams {
+            gloss_chroma: 0.0,
+            ..on
+        };
+        let link = LineSegment {
+            display: InlineDisplay {
+                link_color: true,
+                ..InlineDisplay::default()
+            },
+            ..plain_segment()
+        };
+        for theme in [DEFAULT_THEME, DARK_THEME] {
+            for level in 1..=4_u8 {
+                // Links keep the same color with the gloss on and off.
+                assert_eq!(
+                    segment_text_color(&link, level, display, &theme, &on),
+                    segment_text_color(&link, level, display, &theme, &off),
+                );
+                for block in [display, quote] {
+                    let plain = plain_segment();
+                    let without = segment_text_color(&plain, level, block, &theme, &off);
+                    let with = segment_text_color(&plain, level, block, &theme, &on);
+                    if level >= 3 {
+                        // The dark text sits near white, where the sRGB gamut
+                        // can swallow a small chroma shift.
+                        if !theme_is_dark(&theme) {
+                            assert_ne!(with, without, "level {level}");
+                        }
+                    } else {
+                        assert_eq!(with, without, "level {level}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segment_flow_colors_apply_to_dry_plain_and_quote_text_only() {
+        use crate::theme::{DARK_THEME, DEFAULT_THEME};
+        let display = BlockDisplay::default();
+        let quote = BlockDisplay {
+            tint: BlockTint::Muted,
+            ..BlockDisplay::default()
+        };
+        let on = crate::ink::InkParams {
+            flow: true,
+            ..crate::ink::InkParams::default()
+        };
+        let off = crate::ink::InkParams {
+            flow: false,
+            ..on
+        };
+        let runs = [(0..1, 20_u8)];
+        let colors = |segment: &LineSegment, level, block, theme: &Theme, params| {
+            segment_flow_colors(segment, level, block, theme, params, &runs, "a")
+        };
+        let plain = plain_segment();
+        for theme in [DEFAULT_THEME, DARK_THEME] {
+            let dark = theme_is_dark(&theme);
+            for (block, base) in [(display, theme.foreground), (quote, theme.quote_foreground)] {
+                let result = colors(&plain, 0, block, &theme, &on);
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].0, 0..1);
+                assert_ne!(result[0].1, base);
+                assert_eq!(result[0].1, flow_color(base, 20, dark));
+                // Off, wet, and the stretches with their own meaning keep their color.
+                assert!(colors(&plain, 0, block, &theme, &off).is_empty());
+                for level in 1..=4_u8 {
+                    assert!(colors(&plain, level, block, &theme, &on).is_empty());
+                }
+                for segment in [
+                    LineSegment {
+                        find_match: true,
+                        ..plain_segment()
+                    },
+                    LineSegment {
+                        marked: true,
+                        ..plain_segment()
+                    },
+                    LineSegment {
+                        selected: true,
+                        ..plain_segment()
+                    },
+                    LineSegment {
+                        display: InlineDisplay {
+                            link_color: true,
+                            ..InlineDisplay::default()
+                        },
+                        ..plain_segment()
+                    },
+                    LineSegment {
+                        display: InlineDisplay {
+                            monospace: true,
+                            ..InlineDisplay::default()
+                        },
+                        ..plain_segment()
+                    },
+                ] {
+                    assert!(colors(&segment, 0, block, &theme, &on).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segment_flow_colors_clip_runs_to_the_segment_and_hold_the_cap() {
+        use crate::ink_flow::{FlowToken, flow_cap};
+        use crate::theme::DEFAULT_THEME;
+        let params = crate::ink::InkParams {
+            flow: true,
+            ..crate::ink::InkParams::default()
+        };
+        let quote = BlockDisplay {
+            tint: BlockTint::Muted,
+            ..BlockDisplay::default()
+        };
+        // A segment over visual 2..6 of a line whose runs start before and end
+        // after it.
+        let segment = LineSegment {
+            visual_range: 2..6,
+            ..plain_segment()
+        };
+        let runs = [(0..3, 10_u8), (3..5, 32), (5..9, 4)];
+        let result = segment_flow_colors(
+            &segment,
+            0,
+            quote,
+            &DEFAULT_THEME,
+            &params,
+            &runs,
+            "abcd",
+        );
+        let ranges: Vec<_> = result.iter().map(|(range, _)| range.clone()).collect();
+        assert_eq!(ranges, vec![0..1, 1..3, 3..4]);
+        // 32 thousandths is held to the quote's cap.
+        let cap = flow_cap(FlowToken::Quote, false);
+        assert_eq!(
+            result[1].1,
+            flow_color(DEFAULT_THEME.quote_foreground, 32.min(cap), false)
+        );
     }
 
     #[test]
@@ -3108,6 +3429,7 @@ mod tests {
             wet: vec![(range, 4); wet],
             band: band.then_some((range, 1.0)),
             params: soak_params(true),
+            flow: Default::default(),
         };
         assert!(!soak_exceeds_budget(&frame(MAX_SOAK_PATCHES, false)));
         assert!(!soak_exceeds_budget(&frame(MAX_SOAK_PATCHES - 1, true)));

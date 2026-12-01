@@ -56,6 +56,7 @@ impl EditorView {
         self.ai_prompts.begin_settings_session(cx);
         self.network_settings
             .begin_settings_session(&self.settings.network);
+        self.begin_body_font_settings(window, cx);
         self.settings_error = None;
         self.default_folder_error = None;
         self.file_context_menu_generation = self.file_context_menu_generation.wrapping_add(1);
@@ -747,6 +748,26 @@ impl EditorView {
                     view.set_drying_ink_soak(*checked, cx);
                 });
             });
+        let gloss_view = cx.entity();
+        let drying_ink_gloss = Checkbox::new("settings-drying-ink-gloss")
+            .checked(self.drying_ink_gloss_enabled())
+            .disabled(!drying_ink_on)
+            .label("確定した文字に、乾くまで濡れたツヤを少し残す")
+            .on_click(move |checked, _window, app| {
+                gloss_view.update(app, |view, cx| {
+                    view.set_drying_ink_gloss(*checked, cx);
+                });
+            });
+        // Independent of the drying-ink switch: it shapes dry text only.
+        let ink_flow_view = cx.entity();
+        let ink_flow = Checkbox::new("settings-ink-flow")
+            .checked(self.ink_flow_enabled())
+            .label("文字に墨継ぎの濃淡をつける")
+            .on_click(move |checked, _window, app| {
+                ink_flow_view.update(app, |view, cx| {
+                    view.set_ink_flow(*checked, cx);
+                });
+            });
         let current_speed = self.drying_ink_speed();
         let speed_view = cx.entity();
         let speed_buttons = [
@@ -826,6 +847,7 @@ impl EditorView {
                 .flex_col()
                 .gap_2()
         };
+        let body_font_controls = self.body_font_controls(cx);
         div()
             .flex()
             .flex_col()
@@ -886,6 +908,7 @@ impl EditorView {
                             .child(plain_text)
                             .child(syntax_highlight),
                     )
+                    .child(card("settings-ink-flow-card").child(ink_flow))
                     .child(
                         card("settings-drying-ink-card")
                             .child(drying_ink)
@@ -897,6 +920,7 @@ impl EditorView {
                                     .when(!drying_ink_on, |element| element.opacity(0.5))
                                     .child(drying_ink_band)
                                     .child(drying_ink_soak)
+                                    .child(drying_ink_gloss)
                                     .child(
                                         div()
                                             .text_color(rgb(self.theme.quote_foreground))
@@ -929,6 +953,15 @@ impl EditorView {
                                     .text_color(rgb(self.theme.quote_foreground))
                                     .child("文書には保存されません。タブの切り替えや再起動で消えます。"),
                             ),
+                    )
+                    .child(
+                        card("settings-body-font-card")
+                            .child(
+                                div()
+                                    .text_color(rgb(self.theme.quote_foreground))
+                                    .child("本文フォント"),
+                            )
+                            .child(body_font_controls),
                     ),
             )
             .child(

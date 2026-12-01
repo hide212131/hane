@@ -5,6 +5,7 @@
 //! four questions, this answers them with the same font policy the painted elements
 //! use, so hit testing, the caret and the painted text cannot drift apart.
 
+use crate::body_font::BodyFont;
 use crate::line::{block_font_size, inline_display_for};
 use crate::ranges::partition;
 use gpui::{FontStyle, FontWeight, TextRun, TextStyle, Window, WindowTextSystem, px};
@@ -21,14 +22,29 @@ pub(crate) struct WindowShaper {
     /// boundaries and glyph x positions — not just the painted glyph size —
     /// move with zoom.
     zoom: f32,
+    /// [`BodyFont::epoch`]; see `font_revision`.
+    font_epoch: u64,
+    /// The window's own fallbacks, taken before the body font overrides them.
+    /// Monospace runs use these so code glyphs missing from `ui-monospace` are
+    /// not drawn with the body font's fallback list.
+    monospace_fallbacks: Option<gpui::FontFallbacks>,
 }
 
 impl WindowShaper {
-    pub(crate) fn new(window: &Window, zoom: f32) -> Self {
+    /// `body_font` replaces the window's family, fallbacks and weight, so the
+    /// shaper measures with exactly the font the body is painted with.
+    pub(crate) fn new(window: &Window, zoom: f32, body_font: &BodyFont) -> Self {
+        let mut style = window.text_style();
+        let monospace_fallbacks = style.font_fallbacks.clone();
+        style.font_family = body_font.font.family.clone();
+        style.font_fallbacks = body_font.font.fallbacks.clone();
+        style.font_weight = body_font.font.weight;
         Self {
             text_system: window.text_system().clone(),
-            style: window.text_style(),
+            style,
             zoom,
+            font_epoch: body_font.epoch,
+            monospace_fallbacks,
         }
     }
 
@@ -42,6 +58,8 @@ impl WindowShaper {
         let mut hasher = DefaultHasher::new();
         self.style.font().hash(&mut hasher);
         self.zoom.to_bits().hash(&mut hasher);
+        // Fonts added at run time change glyphs under an unchanged family name.
+        self.font_epoch.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -77,6 +95,7 @@ impl WindowShaper {
                 }
                 if inline.monospace {
                     font.family = "ui-monospace".into();
+                    font.fallbacks = self.monospace_fallbacks.clone();
                 }
                 TextRun {
                     len: range.len(),
@@ -209,7 +228,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
 
         cx.update(|window, _| {
-            let shaper = WindowShaper::new(window, 1.0);
+            let shaper = WindowShaper::new(window, 1.0, &BodyFont::default());
             let editor = Editor::new("*漢字ひらがな* *ascii* **太字** **bold**");
             let index = BlockIndex::from_buffer(editor.document());
             let block = index.blocks().next().expect("one paragraph block");
@@ -306,7 +325,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
 
         cx.update(|window, _| {
-            let shaper = WindowShaper::new(window, 1.0);
+            let shaper = WindowShaper::new(window, 1.0, &BodyFont::default());
             let line = plain_line("# 見出し **b**", true);
             let range_of = |needle: &str| {
                 let start = line.visual_text.find(needle).expect("needle present");
@@ -329,7 +348,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
 
         cx.update(|window, _| {
-            let shaper = WindowShaper::new(window, 1.0);
+            let shaper = WindowShaper::new(window, 1.0, &BodyFont::default());
             for source in ["a `b` c", "- a"] {
                 let plain = plain_line(source, false);
                 let colored = plain_line(source, true);
@@ -356,7 +375,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
 
         cx.update(|window, _| {
-            let shaper = WindowShaper::new(window, 1.0);
+            let shaper = WindowShaper::new(window, 1.0, &BodyFont::default());
             let source = "# 見出し";
             let line = plain_line(source, true);
             let len = line.visual_text.len();
@@ -377,7 +396,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
 
         cx.update(|window, _| {
-            let shaper = WindowShaper::new(window, 1.0);
+            let shaper = WindowShaper::new(window, 1.0, &BodyFont::default());
             let source = "| Header | body |\n| --- | --- |\n| value | cell |";
             let mut editor = Editor::new(source);
             editor
@@ -411,6 +430,91 @@ mod tests {
                     .all(|run| run.font.weight == FontWeight::SEMIBOLD),
                 "disclosed header shaping must use the painted semibold metrics"
             );
+        });
+    }
+
+    fn kaisho_body_font(epoch: u64) -> BodyFont {
+        let installed = ["Klee One", "Klee", "UD Digi Kyokasho N-R"].map(str::to_owned);
+        crate::body_font::resolve_body_font("Klee One", &installed, epoch)
+    }
+
+    #[gpui::test]
+    fn the_body_font_epoch_and_family_change_the_font_revision(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
+
+        cx.update(|window, _| {
+            let revision = |body: &BodyFont| WindowShaper::new(window, 1.0, body).font_revision();
+            let system = revision(&BodyFont::default());
+            assert_eq!(system, revision(&BodyFont::system(0)));
+            assert_ne!(system, revision(&BodyFont::system(1)));
+            assert_ne!(system, revision(&kaisho_body_font(0)));
+            assert_ne!(revision(&kaisho_body_font(0)), revision(&kaisho_body_font(1)));
+        });
+    }
+
+    #[gpui::test]
+    fn runs_carry_the_body_font_and_keep_monospace_and_weight_overrides(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
+
+        cx.update(|window, _| {
+            let body = kaisho_body_font(0);
+            let shaper = WindowShaper::new(window, 1.0, &body);
+            let editor = Editor::new("本文 **太字** `code`");
+            let index = BlockIndex::from_buffer(editor.document());
+            let block = index.blocks().next().expect("one paragraph block");
+            let visual = presented_block(BlockPresentationRequest {
+                editor: &editor,
+                block: &block,
+                visible: &(0..usize::MAX),
+                joined: None,
+                list_projection: None,
+                fence_height_projection: None,
+                table_projection: None,
+                forced_disclosure: None,
+                line_height: DEFAULT_LINE_HEIGHT,
+                disclosure_policy: DisclosurePolicy::Editing,
+            })
+            .expect("block presents");
+            let line = &visual.lines[0];
+            let range_of = |needle: &str| {
+                let start = line.visual_text.find(needle).expect("needle present");
+                start..start + needle.len()
+            };
+            let plain = shaper.runs(line, &range_of("本文"));
+            assert!(plain.iter().all(|run| run.font.family == body.font.family
+                && run.font.fallbacks == body.font.fallbacks
+                && run.font.weight == body.font.weight));
+            let bold = shaper.runs(line, &range_of("太字"));
+            assert!(bold.iter().all(|run| run.font.family == body.font.family
+                && run.font.weight == FontWeight::BOLD));
+            let code = shaper.runs(line, &range_of("code"));
+            assert!(code.iter().all(|run| run.font.family.as_ref() == "ui-monospace"));
+            assert!(
+                code.iter()
+                    .all(|run| run.font.fallbacks == window.text_style().font_fallbacks),
+                "monospace runs must keep the window's default fallbacks"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn caret_x_round_trips_with_a_specified_body_font(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| EditorView::new("", "Untitled", cx));
+
+        cx.update(|window, _| {
+            let shaper = WindowShaper::new(window, 1.0, &kaisho_body_font(0));
+            let source = "# 見出し";
+            let line = plain_line(source, true);
+            let len = line.visual_text.len();
+            for offset in 0..=len {
+                if !source.is_char_boundary(offset) {
+                    continue;
+                }
+                let x = shaper.x_for_offset(&line, 0..len, offset);
+                assert_eq!(shaper.offset_for_x(&line, 0..len, x), offset, "offset {offset}");
+            }
         });
     }
 }
