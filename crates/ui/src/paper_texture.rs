@@ -1218,16 +1218,47 @@ mod tests {
         for strength in STRENGTHS {
             let key = key(true, strength);
             let delta = generate_delta(&key);
+            let chroma = generate_chroma(&key);
+
+            // Real-valued colors, before the 8-bit rounding.
+            let [lightness, a, b] = to_oklab(background);
+            let real_luminance = |step: i16, da: f64, db: f64| {
+                let dl = f64::from(step) / f64::from(QUANT_STEPS);
+                let code = oklab_to_srgb_f((lightness + dl).clamp(0.0, 1.0), a + da, b + db);
+                let channel = |value: f64| {
+                    let value = value / 255.0;
+                    if value <= 0.03928 {
+                        value / 12.92
+                    } else {
+                        ((value + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                0.2126 * channel(code[0]) + 0.7152 * channel(code[1]) + 0.0722 * channel(code[2])
+            };
+            let mut seen = std::collections::HashSet::new();
+            for (&step, &(da, db)) in delta.iter().zip(&chroma) {
+                if !seen.insert((step, da, db)) {
+                    continue;
+                }
+                let without = real_luminance(step, 0.0, 0.0);
+                let with = real_luminance(step, f64::from(da) / CHROMA_STEPS, f64::from(db) / CHROMA_STEPS);
+                let ratio = with / without;
+                assert!(
+                    (0.97..=1.03).contains(&ratio),
+                    "{strength:?}: step {step} chroma ({da}, {db}): {ratio}"
+                );
+            }
+
+            // The 8-bit rounding noise averages out over the whole tile.
             let flat = vec![(0_i8, 0_i8); delta.len()];
             let plain = pixels(&dithered_tile(&key, background, &delta, &flat));
             let mottled = pixels(&generate_tile(&key, background));
-            for (&without, &with) in plain.iter().zip(&mottled) {
-                let ratio = luminance(with) / luminance(without);
-                assert!(
-                    (0.97..=1.03).contains(&ratio),
-                    "{strength:?}: {without:06x} -> {with:06x}: {ratio}"
-                );
-            }
+            let mean = |tile: &[u32]| tile.iter().map(|&rgb| luminance(rgb)).sum::<f64>() / tile.len() as f64;
+            let ratio = mean(&mottled) / mean(&plain);
+            assert!(
+                (0.97..=1.03).contains(&ratio),
+                "{strength:?}: mean luminance ratio {ratio}"
+            );
         }
     }
 
