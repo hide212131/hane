@@ -1017,10 +1017,13 @@ mod tests {
         assert!(stores.settings().load().drying_ink_gloss);
     }
 
+    /// 1 回の wakeup が持つ (完了フラグ, (行, 列, 値) の列)。
+    type WakeupColumn = (bool, Vec<(usize, usize, u8)>);
+
     fn typed_with_gloss(
         cx: &mut gpui::TestAppContext,
         gloss: bool,
-    ) -> (Rendered, Rendered, Vec<(bool, Vec<(usize, usize, u8)>)>) {
+    ) -> (Rendered, Rendered, Vec<WakeupColumn>) {
         let (view, cx) = open_view(cx, "# Title\n\nbody\n", StateStores::memory());
         view.update(cx, |view, cx| view.set_drying_ink_gloss(gloss, cx));
         view.update(cx, |view, _| {
