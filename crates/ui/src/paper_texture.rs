@@ -1063,7 +1063,11 @@ mod tests {
                 high <= target.highlight + 1.0 / QUANT_STEPS,
                 "{strength:?}: max {high}"
             );
-            assert!(low >= -target.shadow, "{strength:?}: min {low}");
+            // Rounding to QUANT_STEPS can overshoot the shadow limit by one step.
+            assert!(
+                low >= -target.shadow - 1.0 / QUANT_STEPS,
+                "{strength:?}: min {low}"
+            );
         }
     }
 
