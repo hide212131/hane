@@ -134,13 +134,16 @@ pub(crate) fn flow_graphemes(text: &str) -> Vec<FlowGrapheme> {
 /// Most source lines kept; the cache is dropped whole beyond this.
 const FLOW_CACHE_LINES: usize = 512;
 
+/// One cached source line: its text (to verify the hash key) and its graphemes.
+type FlowCacheEntry = (Box<str>, Rc<[FlowGrapheme]>);
+
 /// [`flow_graphemes`] shared per source line, so a line wrapped into many rows
 /// is computed once. Keyed by a hash of the line's content and checked against
 /// the stored text, so a changed line never gets an older line's result. It
 /// lives and is cleared together with the view's block layout cache.
 #[derive(Clone, Default)]
 pub(crate) struct FlowCache {
-    lines: Rc<RefCell<HashMap<u64, (Box<str>, Rc<[FlowGrapheme]>)>>>,
+    lines: Rc<RefCell<HashMap<u64, FlowCacheEntry>>>,
 }
 
 impl FlowCache {
