@@ -1442,12 +1442,34 @@ mod tests {
     /// The tile pixel the soak is hardest on: the darkest one in a light theme,
     /// the brightest one in a dark theme.
     fn worst_texture_pixel(theme: &crate::theme::Theme, dark: bool) -> u32 {
-        let budget = if dark {
-            crate::paper_texture::DARK_BUDGET.max
+        if dark {
+            // The dithered dark tile can be a code brighter than its field, so
+            // the brightest pixel of the real tiles is used.
+            let mut worst = (f64::MIN, theme.editor_background);
+            for strength in [
+                hane_session::PaperTextureStrength::Weak,
+                hane_session::PaperTextureStrength::Standard,
+                hane_session::PaperTextureStrength::Strong,
+            ] {
+                let key = crate::paper_texture::TextureKey::new(true, strength, 1.0);
+                let tile = crate::paper_texture::generate_tile(&key, theme.editor_background);
+                for pixel in tile.bgra.as_chunks::<4>().0 {
+                    let rgb = (u32::from(pixel[2]) << 16)
+                        | (u32::from(pixel[1]) << 8)
+                        | u32::from(pixel[0]);
+                    let y = channel_luminance(rgb_channels(rgb));
+                    if y > worst.0 {
+                        worst = (y, rgb);
+                    }
+                }
+            }
+            worst.1
         } else {
-            crate::paper_texture::LIGHT_BUDGET.min
-        };
-        shift_lightness(theme.editor_background, f64::from(budget))
+            shift_lightness(
+                theme.editor_background,
+                f64::from(crate::paper_texture::LIGHT_BUDGET.min),
+            )
+        }
     }
 
     /// Alpha blending in sRGB channels, as the GPU does it.

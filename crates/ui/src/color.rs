@@ -10,15 +10,16 @@ fn srgb_to_linear(channel: u32) -> f64 {
     }
 }
 
-fn linear_to_srgb(value: f64) -> u32 {
+/// The sRGB code value of a linear channel as a real number in `0.0..=255.0`,
+/// before rounding.
+fn linear_to_srgb_f(value: f64) -> f64 {
     let value = value.clamp(0.0, 1.0);
     let encoded = if value <= 0.003_130_8 {
         value * 12.92
     } else {
         1.055 * value.powf(1.0 / 2.4) - 0.055
     };
-    // Rounded value is within 0..=255.
-    (encoded.clamp(0.0, 1.0) * 255.0).round() as u32
+    encoded.clamp(0.0, 1.0) * 255.0
 }
 
 pub(crate) fn to_oklab(rgb: u32) -> [f64; 3] {
@@ -54,6 +55,14 @@ fn in_gamut(linear: [f64; 3]) -> bool {
 /// at the original chroma, chroma is reduced just enough to fit; the lightness
 /// is kept.
 pub(crate) fn from_oklab(lightness: f64, a: f64, b: f64) -> u32 {
+    // Rounded values are within 0..=255.
+    let [r, g, b] = oklab_to_srgb_f(lightness, a, b).map(|code| code.round() as u32);
+    (r << 16) | (g << 8) | b
+}
+
+/// Like [`from_oklab`], but returns the sRGB code values (`0.0..=255.0`) before
+/// rounding, so a caller can dither the rounding.
+pub(crate) fn oklab_to_srgb_f(lightness: f64, a: f64, b: f64) -> [f64; 3] {
     let mut linear = oklab_to_linear(lightness, a, b);
     if !in_gamut(linear) {
         let (mut low, mut high) = (0.0_f64, 1.0_f64);
@@ -67,10 +76,17 @@ pub(crate) fn from_oklab(lightness: f64, a: f64, b: f64) -> u32 {
         }
         linear = oklab_to_linear(lightness, a * low, b * low);
     }
-    (linear_to_srgb(linear[0]) << 16) | (linear_to_srgb(linear[1]) << 8) | linear_to_srgb(linear[2])
+    linear.map(linear_to_srgb_f)
 }
 
 pub(crate) fn shift_lightness(rgb: u32, delta: f64) -> u32 {
     let [lightness, a, b] = to_oklab(rgb);
     from_oklab((lightness + delta).clamp(0.0, 1.0), a, b)
+}
+
+/// Shifts lightness and both chroma axes of `rgb` in OKLab.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn shift_oklab(rgb: u32, dl: f64, da: f64, db: f64) -> u32 {
+    let [lightness, a, b] = to_oklab(rgb);
+    from_oklab((lightness + dl).clamp(0.0, 1.0), a + da, b + db)
 }
