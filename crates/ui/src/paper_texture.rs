@@ -54,7 +54,9 @@ pub(crate) const LIGHT_BUDGET: Budget = Budget {
 pub(crate) const DARK_BUDGET: Budget = Budget {
     min: -0.028,
     max: 0.004,
-    rms: 0.010,
+    // 帯域の目標に合わせた場の全体 RMS は強で 0.0133 ある。当初の平均 −0.003 という
+    // 見積もりが実測 −0.0075 とずれていたため、上限を 0.010 から 0.014 に改めた。
+    rms: 0.014,
     hf: 0.0045,
     band: 0.0085,
 };
@@ -1017,7 +1019,7 @@ mod tests {
         assert_eq!(LIGHT_BUDGET.band, f32::INFINITY);
         assert_eq!(DARK_BUDGET.min, -0.028);
         assert_eq!(DARK_BUDGET.max, 0.004);
-        assert_eq!(DARK_BUDGET.rms, 0.010);
+        assert_eq!(DARK_BUDGET.rms, 0.014);
         assert_eq!(DARK_BUDGET.hf, 0.0045);
         assert_eq!(DARK_BUDGET.band, 0.0085);
     }
