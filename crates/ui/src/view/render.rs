@@ -463,7 +463,11 @@ impl EditorView {
             .flex_row()
             .bg(rgb(self.theme.editor_background))
             .text_color(rgb(self.theme.foreground))
-            .key_context("HaneEditor")
+            .key_context(if self.settings.voice_composition {
+                "HaneEditor VoiceComposition"
+            } else {
+                "HaneEditor"
+            })
             .track_focus(&self.focus_handle(cx));
         let sidebar_viewport_height = f32::from(window.viewport_size().height);
         let sidebar = self.work_folder_sidebar(sidebar_viewport_height, cx);

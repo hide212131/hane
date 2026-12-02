@@ -136,6 +136,23 @@ pub fn register_key_bindings(cx: &mut App) {
     register_secondary_platform_key_bindings(cx);
     register_document_find_macos_key_bindings(cx);
     register_ai_selection_key_binding(cx);
+    #[cfg(target_os = "windows")]
+    cx.bind_keys(voice_composition_key_bindings());
+}
+
+/// Windows' own start / stop key for the voice composition, next to `F7`.
+/// Only the Windows build binds it: the `win` modifier is the platform key in
+/// gpui, so elsewhere it would mean `Cmd` / `Super` and collide with the OS.
+/// It is scoped to the `VoiceComposition` key context, which the view adds to
+/// `HaneEditor` only while the setting is on, so with the setting off the key
+/// is bound to nothing.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn voice_composition_key_bindings() -> Vec<KeyBinding> {
+    vec![KeyBinding::new(
+        "win-j",
+        VoiceCapture,
+        Some("HaneEditor && VoiceComposition"),
+    )]
 }
 
 #[cfg(not(target_os = "macos"))]

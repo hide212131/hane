@@ -1821,6 +1821,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn win_j_starts_and_stops_like_f7_only_while_the_setting_is_on(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::actions::register_key_bindings(cx);
+            // The Windows build binds this itself; bind it here for any OS.
+            cx.bind_keys(crate::actions::voice_composition_key_bindings());
+        });
+        let (view, cx, control) = with_engine(cx, "前文。", "前文。".len());
+        cx.update(|window, app| {
+            let handle = view.read(app).focus_handle(app);
+            window.focus(&handle, app);
+        });
+        // Off: the key is bound to nothing, so nothing starts.
+        view.update(cx, |view, cx| {
+            view.settings.voice_composition = false;
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("win-j");
+        assert!(control.calls().is_empty());
+        view.read_with(cx, |view, _| assert!(!view.voice_recording()));
+        // On: it starts the recording, the same as F7, and stops it again.
+        view.update(cx, |view, cx| {
+            view.settings.voice_composition = true;
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("win-j");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.voice_recording()));
+        let started = control.calls().len();
+        assert!(started > 0);
+        cx.simulate_keystrokes("win-j");
+        settle(cx);
+        assert!(control.calls().len() > started, "the second press stops it");
+        // F7 keeps working as before.
+        view.update(cx, |view, cx| view.voice_debug_cancel(cx));
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(!view.voice_recording()));
+        cx.simulate_keystrokes("f7");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.voice_recording()));
+    }
+
+    #[gpui::test]
     fn losing_the_engine_midway_drops_the_unconfirmed_and_keeps_the_confirmed(
         cx: &mut gpui::TestAppContext,
     ) {
