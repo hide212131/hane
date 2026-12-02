@@ -3157,6 +3157,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-native-certs",
+ "serde_json",
  "windows-sys 0.59.0",
 ]
 

@@ -145,6 +145,7 @@ mod voice_composition;
 mod whisparrot_link;
 pub use whisparrot_link::{LinkCall, LinkWindow, WhisparrotLinkController, run_link_call};
 use whisparrot_link::LinkViewState;
+pub use voice_composition::{VoiceChannelController, VoiceToggle};
 mod reading_mode;
 use reading_mode::{EditorMode, ModeAnchor, command_changes_text};
 mod render;
