@@ -94,6 +94,10 @@ pub(super) struct VoiceViewState {
     owner: Option<(SessionId, u64)>,
     /// The segment `Enter` / `Esc` act on. `None` leaves both keys to the body.
     pub(super) focus: Option<u64>,
+    /// The document revision the focus was last given or confirmed at. A
+    /// caret move leaves the revision alone and so keeps the focus; an edit
+    /// changes it and hands the keys back to the body.
+    focus_rev: Option<Revision>,
     /// The voice stamp each cached block was presented with.
     stamps: HashMap<BlockId, u64>,
     script: Option<ScriptRun>,
@@ -109,6 +113,7 @@ impl VoiceViewState {
 
     pub(super) fn reset(&mut self) {
         self.focus = None;
+        self.focus_rev = None;
         self.stamps.clear();
         self.script = None;
         self.status = None;
@@ -182,6 +187,25 @@ impl EditorView {
         }
     }
 
+    /// Gives the operation focus to `seq` (or takes it away) at the current
+    /// revision of the document.
+    fn voice_assign_focus(&mut self, seq: Option<u64>) {
+        self.voice.focus = seq;
+        self.voice.focus_rev = Some(self.sessions.active().editor().document().revision());
+    }
+
+    /// Called after every input. The focus survives a pure caret move (the
+    /// click or arrow key that goes elsewhere and comes back), because
+    /// `Enter` / `Esc` are taken only while the caret is where the speech is
+    /// composed; an edit of the document hands the keys back to the body.
+    pub(super) fn voice_focus_after_input(&mut self) {
+        let revision = self.sessions.active().editor().document().revision();
+        if self.voice.focus_rev != Some(revision) {
+            self.voice.focus = None;
+        }
+        self.voice.focus_rev = Some(revision);
+    }
+
     fn voice_sync_active(&mut self) {
         self.sessions.active_mut().editor_mut().voice_sync();
     }
@@ -238,7 +262,7 @@ impl EditorView {
                     let mut ordered = self.voice_segments();
                     ordered.sort_by_key(|segment| (segment.offset, segment.seq));
                     if let Some(first) = ordered.first() {
-                        self.voice.focus = Some(first.seq);
+                        self.voice_assign_focus(Some(first.seq));
                     }
                     self.voice_after_display_change(cx);
                 } else {
@@ -284,7 +308,8 @@ impl EditorView {
     /// keeps handing the keys back to the body.
     fn voice_focus_on_arrival(&mut self) {
         if self.voice.focus.is_none() {
-            self.voice.focus = self.voice_next_after(None);
+            let first = self.voice_next_after(None);
+            self.voice_assign_focus(first);
         }
     }
 
@@ -310,7 +335,7 @@ impl EditorView {
         // A commit changed the document: the ordinary after-edit work (save
         // timers, parse, find) runs for it, and clears the focus.
         self.after_input(cx);
-        self.voice.focus = next_focus;
+        self.voice_assign_focus(next_focus);
         self.voice_after_display_change(cx);
     }
 
@@ -327,14 +352,15 @@ impl EditorView {
     /// returns the keys to the body.
     pub fn voice_focus_next(&mut self, cx: &mut Context<Self>) {
         self.voice_sync_active();
-        self.voice.focus = self.voice_next_after(self.voice.focus);
+        let next = self.voice_next_after(self.voice.focus);
+        self.voice_assign_focus(next);
         cx.notify();
     }
 
     pub fn voice_set_focus(&mut self, seq: u64, cx: &mut Context<Self>) {
         self.voice_sync_active();
         if self.voice_segments().iter().any(|segment| segment.seq == seq) {
-            self.voice.focus = Some(seq);
+            self.voice_assign_focus(Some(seq));
             cx.notify();
         }
     }
@@ -369,7 +395,7 @@ impl EditorView {
     pub fn voice_discard(&mut self, seq: u64, cx: &mut Context<Self>) {
         let next = self.voice_next_after(Some(seq));
         if self.sessions.active_mut().editor_mut().voice_discard(seq).is_ok() {
-            self.voice.focus = next.filter(|next| *next != seq);
+            self.voice_assign_focus(next.filter(|next| *next != seq));
             self.voice_after_display_change(cx);
         }
     }
@@ -1185,6 +1211,49 @@ mod tests {
         view.update(cx, |view, cx| assert!(view.voice_handle_escape(cx)));
         assert_eq!(text_of(&view, cx), "本文音声");
         assert!(pending_seqs(&view, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn moving_the_caret_away_and_back_keeps_enter_and_escape_working(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = untitled(cx, "本文\n別段落", "本文".len());
+        let mut feed = Feed(1);
+        feed.start(&view, cx);
+        feed.raw(&view, cx, 1, "音声");
+        // The caret leaves through the real input path (arrow keys), which
+        // runs `after_input`, and returns the same way.
+        view.update(cx, |view, cx| {
+            view.dispatch(EditorCommand::MoveDown { extend: false }, cx);
+            assert_ne!(view.editor().selection().active.0, "本文".len());
+            assert_eq!(view.voice_focused(), Some(1));
+            assert!(!view.voice_handle_enter(cx));
+            assert!(!view.voice_handle_escape(cx));
+            view.dispatch(EditorCommand::MoveUp { extend: false }, cx);
+        });
+        select(&view, cx, "本文".len(), "本文".len());
+        view.update(cx, |view, cx| {
+            // A click re-enters `after_input` as well.
+            view.after_input(cx);
+            assert_eq!(view.voice_focused(), Some(1));
+            assert!(view.voice_handle_enter(cx));
+        });
+        assert_eq!(text_of(&view, cx), "本文音声\n別段落");
+        // The same for Esc after a second trip.
+        feed.raw(&view, cx, 2, "次");
+        view.update(cx, |view, cx| {
+            view.dispatch(EditorCommand::MoveToEnd { extend: false }, cx);
+            view.dispatch(EditorCommand::MoveToStart { extend: false }, cx);
+        });
+        select(&view, cx, "本文音声".len(), "本文音声".len());
+        view.update(cx, |view, cx| assert!(view.voice_handle_escape(cx)));
+        assert!(pending_seqs(&view, cx).is_empty());
+        assert_eq!(text_of(&view, cx), "本文音声\n別段落");
+        // An edit elsewhere still hands the keys back to the body.
+        feed.raw(&view, cx, 3, "三");
+        select(&view, cx, "本文音声\n別".len(), "本文音声\n別".len());
+        view.update(cx, |view, cx| view.insert_text("X", cx));
+        view.read_with(cx, |view, _| assert_eq!(view.voice_focused(), None));
     }
 
     #[gpui::test]
