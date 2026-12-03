@@ -84,8 +84,31 @@ struct EngineRun {
     stopping: bool,
 }
 
+/// The application's hook for the control channel that lets another process
+/// (the standalone whisparrot) start and stop a recording. Implemented by the
+/// app, which owns the channel; the view only says when it should listen.
+pub trait VoiceChannelController: Send + Sync {
+    /// Starts (`true`) or stops (`false`) listening. An error means the channel
+    /// did not reach the requested state; its message must not contain secrets.
+    fn set_listening(&self, listening: bool) -> Result<(), String>;
+}
+
+/// What a start / stop request from the control channel came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceToggle {
+    /// A recording was started.
+    Started,
+    /// A running recording was asked to stop.
+    Stopped,
+    /// Nothing changed: the setting is off, there is no engine, the session is
+    /// in transition, or leftovers of an earlier run still wait for review.
+    Error,
+}
+
 #[derive(Default)]
 pub(super) struct VoiceViewState {
+    /// The control channel's switch, where the platform has one.
+    channel: Option<Arc<dyn VoiceChannelController>>,
     /// The engine, or `None` where there is none (the debug script still runs).
     control: Option<Arc<dyn VoiceControl>>,
     /// The engine recording in progress, until its `session.end`.
@@ -94,6 +117,10 @@ pub(super) struct VoiceViewState {
     owner: Option<(SessionId, u64)>,
     /// The segment `Enter` / `Esc` act on. `None` leaves both keys to the body.
     pub(super) focus: Option<u64>,
+    /// The document revision the focus was last given or confirmed at. A
+    /// caret move leaves the revision alone and so keeps the focus; an edit
+    /// changes it and hands the keys back to the body.
+    focus_rev: Option<Revision>,
     /// The voice stamp each cached block was presented with.
     stamps: HashMap<BlockId, u64>,
     script: Option<ScriptRun>,
@@ -109,6 +136,7 @@ impl VoiceViewState {
 
     pub(super) fn reset(&mut self) {
         self.focus = None;
+        self.focus_rev = None;
         self.stamps.clear();
         self.script = None;
         self.status = None;
@@ -144,8 +172,36 @@ impl EditorView {
         } else {
             self.voice_cancel_everywhere();
         }
+        self.voice_sync_channel();
         self.store_settings();
         cx.notify();
+    }
+
+    /// Installs the control channel's switch and brings it in step with the
+    /// setting (listening only while voice composition is on).
+    pub fn attach_voice_channel(&mut self, channel: Option<Arc<dyn VoiceChannelController>>) {
+        self.voice.channel = channel;
+        self.voice_sync_channel();
+    }
+
+    /// Makes the channel listen exactly while the setting is on. A failure is
+    /// shown in the strip; the setting itself stays as the user chose it.
+    fn voice_sync_channel(&mut self) {
+        let Some(channel) = self.voice.channel.clone() else {
+            return;
+        };
+        if let Err(message) = channel.set_listening(self.settings.voice_composition) {
+            self.voice.status = Some(format!("音声の外部操作を切り替えられませんでした: {message}"));
+        }
+    }
+
+    /// A start / stop request from the control channel. It takes exactly the
+    /// path of `F7` ([`Self::voice_capture_toggle`]) and reports what that did.
+    pub fn voice_channel_toggle(&mut self, cx: &mut Context<Self>) -> VoiceToggle {
+        let before = self.voice.engine.as_ref().map(|run| run.stopping);
+        self.voice_capture_toggle(cx);
+        let after = self.voice.engine.as_ref().map(|run| run.stopping);
+        voice_toggle_outcome(before, after)
     }
 
     /// Drops the session of the document that owns it and clears the view's
@@ -180,6 +236,25 @@ impl EditorView {
         if (id, generation) != current {
             self.voice_cancel_everywhere();
         }
+    }
+
+    /// Gives the operation focus to `seq` (or takes it away) at the current
+    /// revision of the document.
+    fn voice_assign_focus(&mut self, seq: Option<u64>) {
+        self.voice.focus = seq;
+        self.voice.focus_rev = Some(self.sessions.active().editor().document().revision());
+    }
+
+    /// Called after every input. The focus survives a pure caret move (the
+    /// click or arrow key that goes elsewhere and comes back), because
+    /// `Enter` / `Esc` are taken only while the caret is where the speech is
+    /// composed; an edit of the document hands the keys back to the body.
+    pub(super) fn voice_focus_after_input(&mut self) {
+        let revision = self.sessions.active().editor().document().revision();
+        if self.voice.focus_rev != Some(revision) {
+            self.voice.focus = None;
+        }
+        self.voice.focus_rev = Some(revision);
     }
 
     fn voice_sync_active(&mut self) {
@@ -238,7 +313,7 @@ impl EditorView {
                     let mut ordered = self.voice_segments();
                     ordered.sort_by_key(|segment| (segment.offset, segment.seq));
                     if let Some(first) = ordered.first() {
-                        self.voice.focus = Some(first.seq);
+                        self.voice_assign_focus(Some(first.seq));
                     }
                     self.voice_after_display_change(cx);
                 } else {
@@ -284,7 +359,8 @@ impl EditorView {
     /// keeps handing the keys back to the body.
     fn voice_focus_on_arrival(&mut self) {
         if self.voice.focus.is_none() {
-            self.voice.focus = self.voice_next_after(None);
+            let first = self.voice_next_after(None);
+            self.voice_assign_focus(first);
         }
     }
 
@@ -310,7 +386,7 @@ impl EditorView {
         // A commit changed the document: the ordinary after-edit work (save
         // timers, parse, find) runs for it, and clears the focus.
         self.after_input(cx);
-        self.voice.focus = next_focus;
+        self.voice_assign_focus(next_focus);
         self.voice_after_display_change(cx);
     }
 
@@ -327,14 +403,15 @@ impl EditorView {
     /// returns the keys to the body.
     pub fn voice_focus_next(&mut self, cx: &mut Context<Self>) {
         self.voice_sync_active();
-        self.voice.focus = self.voice_next_after(self.voice.focus);
+        let next = self.voice_next_after(self.voice.focus);
+        self.voice_assign_focus(next);
         cx.notify();
     }
 
     pub fn voice_set_focus(&mut self, seq: u64, cx: &mut Context<Self>) {
         self.voice_sync_active();
         if self.voice_segments().iter().any(|segment| segment.seq == seq) {
-            self.voice.focus = Some(seq);
+            self.voice_assign_focus(Some(seq));
             cx.notify();
         }
     }
@@ -369,7 +446,7 @@ impl EditorView {
     pub fn voice_discard(&mut self, seq: u64, cx: &mut Context<Self>) {
         let next = self.voice_next_after(Some(seq));
         if self.sessions.active_mut().editor_mut().voice_discard(seq).is_ok() {
-            self.voice.focus = next.filter(|next| *next != seq);
+            self.voice_assign_focus(next.filter(|next| *next != seq));
             self.voice_after_display_change(cx);
         }
     }
@@ -701,6 +778,17 @@ impl EditorView {
 /// The line a caret at `offset` is drawn on: the line that starts at or before
 /// it and ends after it, else the line that ends exactly there (a last line
 /// without a terminator, or a range that leaves the terminator out).
+/// What a toggle did, from the engine run's `stopping` flag (`None` when there
+/// is no run) before and after it: a run appearing is a start, a running one
+/// turning to stopping is a stop, anything else changed nothing.
+fn voice_toggle_outcome(before: Option<bool>, after: Option<bool>) -> VoiceToggle {
+    match (before, after) {
+        (None, Some(false)) => VoiceToggle::Started,
+        (Some(false), Some(true)) => VoiceToggle::Stopped,
+        _ => VoiceToggle::Error,
+    }
+}
+
 fn owning_line(bounds: &[(usize, usize)], offset: usize) -> Option<usize> {
     bounds
         .iter()
@@ -1185,6 +1273,49 @@ mod tests {
         view.update(cx, |view, cx| assert!(view.voice_handle_escape(cx)));
         assert_eq!(text_of(&view, cx), "本文音声");
         assert!(pending_seqs(&view, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn moving_the_caret_away_and_back_keeps_enter_and_escape_working(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = untitled(cx, "本文\n別段落", "本文".len());
+        let mut feed = Feed(1);
+        feed.start(&view, cx);
+        feed.raw(&view, cx, 1, "音声");
+        // The caret leaves through the real input path (arrow keys), which
+        // runs `after_input`, and returns the same way.
+        view.update(cx, |view, cx| {
+            view.dispatch(EditorCommand::MoveDown { extend: false }, cx);
+            assert_ne!(view.editor().selection().active.0, "本文".len());
+            assert_eq!(view.voice_focused(), Some(1));
+            assert!(!view.voice_handle_enter(cx));
+            assert!(!view.voice_handle_escape(cx));
+            view.dispatch(EditorCommand::MoveUp { extend: false }, cx);
+        });
+        select(&view, cx, "本文".len(), "本文".len());
+        view.update(cx, |view, cx| {
+            // A click re-enters `after_input` as well.
+            view.after_input(cx);
+            assert_eq!(view.voice_focused(), Some(1));
+            assert!(view.voice_handle_enter(cx));
+        });
+        assert_eq!(text_of(&view, cx), "本文音声\n別段落");
+        // The same for Esc after a second trip.
+        feed.raw(&view, cx, 2, "次");
+        view.update(cx, |view, cx| {
+            view.dispatch(EditorCommand::MoveToEnd { extend: false }, cx);
+            view.dispatch(EditorCommand::MoveToStart { extend: false }, cx);
+        });
+        select(&view, cx, "本文音声".len(), "本文音声".len());
+        view.update(cx, |view, cx| assert!(view.voice_handle_escape(cx)));
+        assert!(pending_seqs(&view, cx).is_empty());
+        assert_eq!(text_of(&view, cx), "本文音声\n別段落");
+        // An edit elsewhere still hands the keys back to the body.
+        feed.raw(&view, cx, 3, "三");
+        select(&view, cx, "本文音声\n別".len(), "本文音声\n別".len());
+        view.update(cx, |view, cx| view.insert_text("X", cx));
+        view.read_with(cx, |view, _| assert_eq!(view.voice_focused(), None));
     }
 
     #[gpui::test]
@@ -1749,6 +1880,148 @@ mod tests {
         view.update(cx, |view, _| view.attach_voice_control(None));
         toggle(&view, cx);
         assert!(status_of(&view, cx).unwrap().contains("音声エンジン"));
+    }
+
+    #[gpui::test]
+    fn win_j_starts_and_stops_like_f7_only_while_the_setting_is_on(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::actions::register_key_bindings(cx);
+            // The Windows build binds this itself; bind it here for any OS.
+            cx.bind_keys(crate::actions::voice_composition_key_bindings());
+        });
+        let (view, cx, control) = with_engine(cx, "前文。", "前文。".len());
+        cx.update(|window, app| {
+            let handle = view.read(app).focus_handle(app);
+            window.focus(&handle, app);
+        });
+        // Off: the key is bound to nothing, so nothing starts.
+        view.update(cx, |view, cx| {
+            view.settings.voice_composition = false;
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("win-j");
+        assert!(control.calls().is_empty());
+        view.read_with(cx, |view, _| assert!(!view.voice_recording()));
+        // On: it starts the recording, the same as F7, and stops it again.
+        view.update(cx, |view, cx| {
+            view.settings.voice_composition = true;
+            cx.notify();
+        });
+        settle(cx);
+        cx.simulate_keystrokes("win-j");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.voice_recording()));
+        let started = control.calls().len();
+        assert!(started > 0);
+        cx.simulate_keystrokes("win-j");
+        settle(cx);
+        assert!(control.calls().len() > started, "the second press stops it");
+        // F7 keeps working as before.
+        view.update(cx, |view, cx| view.voice_debug_cancel(cx));
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(!view.voice_recording()));
+        cx.simulate_keystrokes("f7");
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.voice_recording()));
+    }
+
+    #[derive(Default)]
+    struct FakeChannel {
+        switches: std::sync::Mutex<Vec<bool>>,
+        fail: std::sync::Mutex<bool>,
+    }
+
+    impl VoiceChannelController for FakeChannel {
+        fn set_listening(&self, listening: bool) -> Result<(), String> {
+            self.switches.lock().unwrap().push(listening);
+            if *self.fail.lock().unwrap() {
+                Err("使用中です".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn channel_toggle(view: &TestView, cx: &mut TestCx) -> VoiceToggle {
+        let result = view.update(cx, |view, cx| view.voice_channel_toggle(cx));
+        settle(cx);
+        result
+    }
+
+    #[gpui::test]
+    fn the_control_channel_listens_only_while_the_setting_is_on(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open_view(cx, SessionSet::with_untitled("", "Untitled"), false);
+        let channel = Arc::new(FakeChannel::default());
+        view.update(cx, |view, _| view.attach_voice_channel(Some(channel.clone())));
+        assert_eq!(*channel.switches.lock().unwrap(), [false]);
+        view.update(cx, |view, cx| view.set_voice_composition(true, cx));
+        view.update(cx, |view, cx| view.set_voice_composition(false, cx));
+        // A repeated value changes nothing and tells the channel nothing.
+        view.update(cx, |view, cx| view.set_voice_composition(false, cx));
+        assert_eq!(*channel.switches.lock().unwrap(), [false, true, false]);
+        // Attaching while the setting is already on starts listening at once.
+        view.update(cx, |view, cx| view.set_voice_composition(true, cx));
+        let later = Arc::new(FakeChannel::default());
+        view.update(cx, |view, _| view.attach_voice_channel(Some(later.clone())));
+        assert_eq!(*later.switches.lock().unwrap(), [true]);
+        // A channel that cannot switch is reported and leaves the setting alone.
+        *later.fail.lock().unwrap() = true;
+        view.update(cx, |view, cx| view.set_voice_composition(false, cx));
+        view.read_with(cx, |view, _| {
+            assert!(!view.voice_composition_enabled());
+            assert!(view.voice.status.as_deref().unwrap().contains("使用中です"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_channel_toggle_starts_and_stops_through_the_f7_path(cx: &mut gpui::TestAppContext) {
+        let (view, cx, control) = with_engine(cx, "前文。", "前文。".len());
+        // Setting off: nothing starts and it is reported as an error.
+        view.update(cx, |view, cx| view.set_voice_composition(false, cx));
+        assert_eq!(channel_toggle(&view, cx), VoiceToggle::Error);
+        assert!(control.calls().is_empty());
+        view.update(cx, |view, cx| view.set_voice_composition(true, cx));
+        assert_eq!(channel_toggle(&view, cx), VoiceToggle::Started);
+        view.read_with(cx, |view, _| assert!(view.voice_recording()));
+        let session = session_of(&view, cx);
+        assert_eq!(control.calls(), [format!("begin {session}")]);
+        assert_eq!(channel_toggle(&view, cx), VoiceToggle::Stopped);
+        assert_eq!(
+            control.calls(),
+            [format!("begin {session}"), format!("stop {session}")]
+        );
+        // The session is in transition (stop sent, results still draining):
+        // a further request neither starts nor stops anything.
+        assert_eq!(channel_toggle(&view, cx), VoiceToggle::Error);
+        assert_eq!(control.calls().len(), 2);
+    }
+
+    #[gpui::test]
+    fn a_channel_toggle_is_refused_like_f7_when_the_engine_cannot_be_used(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // No engine at all.
+        let (view, cx) = open_view(cx, SessionSet::with_untitled("", "Untitled"), true);
+        assert_eq!(channel_toggle(&view, cx), VoiceToggle::Error);
+    }
+
+    #[gpui::test]
+    fn a_channel_toggle_is_an_error_when_the_engine_refuses_to_begin(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, control) = with_engine(cx, "前文。", "前文。".len());
+        *control.refuse.lock().unwrap() = Some("エンジンがありません".to_owned());
+        assert_eq!(channel_toggle(&view, cx), VoiceToggle::Error);
+        view.read_with(cx, |view, _| assert!(!view.voice_recording()));
+    }
+
+    #[test]
+    fn the_toggle_outcome_follows_the_engine_run() {
+        assert_eq!(voice_toggle_outcome(None, Some(false)), VoiceToggle::Started);
+        assert_eq!(voice_toggle_outcome(Some(false), Some(true)), VoiceToggle::Stopped);
+        assert_eq!(voice_toggle_outcome(Some(true), Some(true)), VoiceToggle::Error);
+        assert_eq!(voice_toggle_outcome(None, None), VoiceToggle::Error);
     }
 
     #[gpui::test]

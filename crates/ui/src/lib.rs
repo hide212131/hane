@@ -42,7 +42,7 @@ pub use view::run_link_call;
 pub use view::{
     AiLifecycle, AiResume, AppUpdateController, AppUpdatePhase, AppUpdateSnapshot, EditorView,
     ExplorerRepairScope, ExternalOpenGuard, ExternalOpenOutcome, ExternalOpenQueue, LinkCall, LinkWindow, NetworkSettingsApplier, PreparedUpdate, RestartBlocker, RestartObservation,
-    RestartPreparation, RestartTicketFile, RestartTicketSnapshot, SharedExternalOpenQueue, WhisparrotLinkController,
+    RestartPreparation, RestartTicketFile, RestartTicketSnapshot, SharedExternalOpenQueue, VoiceChannelController, VoiceToggle, WhisparrotLinkController,
 };
 
 /// Tracks the settings component setup once per GPUI application.

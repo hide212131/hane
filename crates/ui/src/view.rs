@@ -145,6 +145,7 @@ mod voice_composition;
 mod whisparrot_link;
 pub use whisparrot_link::{LinkCall, LinkWindow, WhisparrotLinkController, run_link_call};
 use whisparrot_link::LinkViewState;
+pub use voice_composition::{VoiceChannelController, VoiceToggle};
 mod reading_mode;
 use reading_mode::{EditorMode, ModeAnchor, command_changes_text};
 mod render;
@@ -2768,8 +2769,9 @@ impl EditorView {
     }
 
     pub(crate) fn after_input(&mut self, cx: &mut Context<Self>) {
-        // Any edit or caret move hands Tab / Esc back to the body.
-        self.voice.focus = None;
+        // An edit hands Enter / Esc back to the body; a caret move keeps the
+        // focus, as the keys are taken only while the caret is in the region.
+        self.voice_focus_after_input();
         // Let the drying-ink ledger follow this edit before anything else
         // looks at the document.
         self.sync_drying_ink();

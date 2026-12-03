@@ -35,6 +35,8 @@ mod limited_start;
 mod network_state;
 #[cfg(target_os = "windows")]
 mod open_request;
+#[cfg(any(target_os = "windows", test))]
+mod voice_channel;
 mod voice_engine;
 #[cfg(target_os = "windows")]
 mod whisparrot_link;
@@ -995,6 +997,8 @@ pub(crate) fn open_editor(cx: &mut App, launch: EditorLaunch) {
         whisparrot_link::start(cx, window, setup);
     }
     voice_engine::start(cx, window);
+    #[cfg(target_os = "windows")]
+    voice_channel::start(cx, window);
     if let Some(service) = auto_update_service {
         // The first deadline counts from the window's creation, not from
         // process start, so a long document load cannot make the first request
