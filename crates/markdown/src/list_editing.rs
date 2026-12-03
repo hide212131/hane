@@ -586,12 +586,17 @@ pub fn plan_list_edit(
                 selection,
             )
             .unwrap_or_else(|| transform_subtree(&source, item, delta as isize, caret));
-            if !indent_keeps_empty_item(&source, projection, item, previous, &plan) {
-                return Ok(ListEditPlanResult::Handled(MarkdownEditPlan::NoOp {
-                    selection_after: selection,
-                }));
+            if indent_keeps_empty_item(&source, projection, item, previous, &plan) {
+                return Ok(ListEditPlanResult::Handled(plan));
             }
-            Ok(ListEditPlanResult::Handled(plan))
+            if let Some(fallback) = blank_line_indent_fallback(&source, item, &plan) {
+                if indent_keeps_empty_item(&source, projection, item, previous, &fallback) {
+                    return Ok(ListEditPlanResult::Handled(fallback));
+                }
+            }
+            Ok(ListEditPlanResult::Handled(MarkdownEditPlan::NoOp {
+                selection_after: selection,
+            }))
         }
         ListEditIntent::Outdent => {
             if !on_opening_line || item.depth <= 1 {
@@ -704,6 +709,48 @@ pub fn plan_list_edit(
     }
 }
 
+/// Builds the "blank line" variant of a vetoed Indent plan: the same
+/// replacement preceded by the line terminator that ends the line before the
+/// item, so the moved item is separated from the previous paragraph by an
+/// empty line. Returns `None` when the plan is not a `Replace`, the item is
+/// inside a quote (a bare blank line would end the quote), or no terminator is
+/// available. The caller must still re-verify the result.
+fn blank_line_indent_fallback(
+    source: &str,
+    item: &ListEditItem,
+    plan: &MarkdownEditPlan,
+) -> Option<MarkdownEditPlan> {
+    let MarkdownEditPlan::Replace {
+        range,
+        replacement,
+        selection_after,
+    } = plan
+    else {
+        return None;
+    };
+    if item.in_quote || range.start.0 == 0 || range.start.0 > source.len() {
+        return None;
+    }
+    if !source.is_char_boundary(range.start.0)
+        || line_start(source.as_bytes(), range.start.0) != range.start.0
+    {
+        return None;
+    }
+    let terminator = line_terminator_before(source, range.start.0);
+    if terminator.is_empty() {
+        return None;
+    }
+    let shift = terminator.len();
+    Some(MarkdownEditPlan::Replace {
+        range: *range,
+        replacement: format!("{terminator}{replacement}"),
+        selection_after: SourceSelection {
+            anchor: SourceOffset(selection_after.anchor.0 + shift),
+            active: SourceOffset(selection_after.active.0 + shift),
+        },
+    })
+}
+
 /// Whether an Indent candidate keeps an empty marker-only item a formal list
 /// item under its previous sibling once the block is parsed again.
 ///
@@ -749,11 +796,20 @@ fn indent_keeps_empty_item(
     }
     let mut block = source[base..block_end].to_owned();
     block.replace_range(range.start.0 - base..range.end.0 - base, replacement);
-    let leading = replacement
+    // A blank-line fallback plan starts with one line terminator; the moved
+    // marker sits after it.
+    let terminator_skip = if replacement.starts_with("\r\n") {
+        2
+    } else if replacement.starts_with('\n') {
+        1
+    } else {
+        0
+    };
+    let leading = replacement[terminator_skip..]
         .bytes()
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .count();
-    let moved_marker = range.start.0 + leading;
+    let moved_marker = range.start.0 + terminator_skip + leading;
     let previous_marker = previous.marker_range.start.0;
 
     let parsed = crate::parse_document(
@@ -3183,21 +3239,94 @@ mod tests {
     /// source are exact and not an artifact of how the parser happens to
     /// report ranges.
     #[test]
-    fn indent_of_empty_item_that_would_not_reparse_as_item_is_noop() {
-        for text in [
-            "- abc\n- ",
-            "- [ ] abc\n- ",
-            "- abc\n  def\n- ",
-            "1. abc\n2. ",
-            "- abc\r\n- ",
-            "- abc\n-\t",
+    fn indent_of_vetoed_empty_item_inserts_a_blank_line() {
+        for (text, expected) in [
+            ("- abc\n- ", "- abc\n\n  - "),
+            ("- [ ] abc\n- ", "- [ ] abc\n\n  - "),
+            ("- abc\n  def\n- ", "- abc\n  def\n\n  - "),
+            ("1. abc\n2. ", "1. abc\n\n   1. "),
+            ("- abc\r\n- ", "- abc\r\n\r\n  - "),
+            ("- abc\n-\t", "- abc\n\n  -\t"),
         ] {
-            assert_eq!(
-                plan(text, text.len(), ListEditIntent::Indent),
-                MarkdownEditPlan::NoOp {
-                    selection_after: SourceSelection::caret(SourceOffset(text.len())),
-                },
-                "{text:?}"
+            let MarkdownEditPlan::Replace { .. } = plan(text, text.len(), ListEditIntent::Indent)
+            else {
+                panic!("expected replacement for {text:?}");
+            };
+            let (edited, caret) = replacement(text, text.len(), ListEditIntent::Indent);
+            assert_eq!(edited, expected, "{text:?}");
+            let items = reparsed_items(&edited);
+            let last = items.last().unwrap();
+            assert!(last.is_parser_item, "{expected:?}");
+            assert_eq!(last.depth, 2, "{expected:?}");
+            assert_eq!(items[0].depth, 1, "{expected:?}");
+            assert_eq!(caret, last.body_range.start.0, "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn indent_of_vetoed_empty_item_does_not_create_a_heading() {
+        use crate::NodeKind;
+
+        let text = "- abc\n- ";
+        let (edited, _) = replacement(text, text.len(), ListEditIntent::Indent);
+        let parsed = parse_document(Revision(1), SourceRange::new(0, edited.len()), &edited);
+        assert!(
+            !parsed
+                .tree
+                .blocks()
+                .any(|(_, block)| matches!(block.kind, NodeKind::Heading(_))),
+            "{edited:?}"
+        );
+    }
+
+    #[test]
+    fn indent_of_vetoed_middle_empty_item_keeps_following_sibling() {
+        let text = "- abc\n- \n- def";
+        let (edited, caret) = replacement(text, 8, ListEditIntent::Indent);
+        assert_eq!(edited, "- abc\n\n  - \n- def");
+        assert_eq!(caret, 11);
+        let items = reparsed_items(&edited);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1].depth, 2);
+        assert_eq!(items[2].depth, 1);
+    }
+
+    #[test]
+    fn indent_of_vetoed_empty_item_in_existing_sublist_inserts_a_blank_line() {
+        let text = "- abc\n  - x\n  - ";
+        let (edited, caret) = replacement(text, text.len(), ListEditIntent::Indent);
+        let items = reparsed_items(&edited);
+        let last = items.last().unwrap();
+        if edited.contains("\n\n") {
+            assert!(last.is_parser_item, "{edited:?}");
+            assert_eq!(last.depth, 3, "{edited:?}");
+            assert_eq!(caret, last.body_range.start.0, "{edited:?}");
+        }
+    }
+
+    #[test]
+    fn indent_without_veto_does_not_insert_a_blank_line() {
+        let text = "- abc\n- x";
+        assert_edit(text, text.len(), ListEditIntent::Indent, "- abc\n  - x", 11);
+    }
+
+    #[test]
+    fn indent_of_vetoed_empty_item_in_quote_is_not_given_a_blank_line() {
+        let text = "> - abc\n> - ";
+        let source_range = SourceRange::new(0, text.len());
+        let parsed = parse_document(Revision(1), source_range, text);
+        let projection = build_list_edit_projection(&parsed, text);
+        let result = plan_list_edit(
+            &RopeBuffer::from_text(text),
+            &projection,
+            SourceSelection::caret(SourceOffset(text.len())),
+            ListEditIntent::Indent,
+        )
+        .unwrap();
+        if let ListEditPlanResult::Handled(MarkdownEditPlan::Replace { replacement, .. }) = result {
+            assert!(
+                !replacement.starts_with('\n') && !replacement.starts_with("\r\n"),
+                "{replacement:?}"
             );
         }
     }
