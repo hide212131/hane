@@ -328,7 +328,7 @@ mod tests {
             {
                 let toggles = Arc::clone(&toggles);
                 move |_| {
-                    if toggles.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+                    if toggles.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                         Reply::Started
                     } else {
                         Reply::Stopped
