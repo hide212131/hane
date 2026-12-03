@@ -97,10 +97,14 @@ impl EditorView {
         self.prune_external_comparison();
         self.begin_mermaid_frame(window, cx);
         self.schedule_document_parse(cx);
+        // The strip's visibility is derived from the voice state, so bring
+        // that up to date before reserving its height.
+        self.voice_sync_active();
         self.viewport_height = (f32::from(window.viewport_size().height)
             - self.theme.header_height
             - self.theme.footer_height
-            - self.document_find_reserved_height())
+            - self.document_find_reserved_height()
+            - self.voice_strip_reserved_height())
         .max(self.line_height());
         self.step_measurement_scroll(window);
         // The width of the text column decides where every row breaks, so it is

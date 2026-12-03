@@ -27,6 +27,30 @@ use std::hash::{BuildHasher, Hash, Hasher};
 /// The fixed script the debug command feeds in.
 const SCRIPT_LAST_SEQ: u64 = 4;
 
+/// Most segment rows the strip lists.
+const VOICE_STRIP_MAX_ROWS: usize = 8;
+/// Fixed height of the header row and of every segment row. Each row holds
+/// small ghost buttons, so the height is pinned explicitly (rather than left
+/// to the buttons' intrinsic size) to make `voice_strip_reserved_height` match
+/// the laid-out strip exactly.
+const VOICE_STRIP_ROW_HEIGHT: f32 = 28.0;
+/// `gap_1` between the header and the rows, and between rows.
+const VOICE_STRIP_GAP: f32 = 4.0;
+/// `py_1` above and below the content.
+const VOICE_STRIP_PADDING_Y: f32 = 4.0;
+/// `border_t_1`.
+const VOICE_STRIP_BORDER: f32 = 1.0;
+
+/// Total height of a visible strip listing `segments` segments:
+/// border + 2 * py + header + (rows * (gap + row height)).
+fn voice_strip_height(segments: usize) -> f32 {
+    let rows = segments.min(VOICE_STRIP_MAX_ROWS) as f32;
+    VOICE_STRIP_BORDER
+        + VOICE_STRIP_PADDING_Y * 2.0
+        + VOICE_STRIP_ROW_HEIGHT
+        + rows * (VOICE_STRIP_GAP + VOICE_STRIP_ROW_HEIGHT)
+}
+
 fn script_events() -> Vec<VoiceEvent> {
     let raw = |seq: u64, text: &str, polish: PolishMode| VoiceEvent::SegmentRaw {
         seq,
@@ -257,8 +281,27 @@ impl EditorView {
         self.voice.focus_rev = Some(revision);
     }
 
-    fn voice_sync_active(&mut self) {
+    pub(super) fn voice_sync_active(&mut self) {
         self.sessions.active_mut().editor_mut().voice_sync();
+    }
+
+    /// How much of the window height the voice strip's row currently takes
+    /// below the body: zero while it is not shown (the same condition as
+    /// `voice_strip_element`), otherwise its fixed layout height. Subtracted
+    /// from `self.viewport_height` so scrolling and caret visibility treat the
+    /// strip's top edge as the body's bottom. The strip sits under the body,
+    /// so window-to-content y conversions are unaffected.
+    pub(super) fn voice_strip_reserved_height(&self) -> f32 {
+        if !self.settings.voice_composition {
+            return 0.0;
+        }
+        let editor = self.sessions.active().editor();
+        let active = editor.voice().is_some();
+        if !active && editor.voice_notice().is_none() && self.voice.status.is_none() {
+            return 0.0;
+        }
+        let segments = editor.voice().map_or(0, |voice| voice.segments().len());
+        voice_strip_height(segments)
     }
 
     fn voice_segments(&self) -> Vec<SegmentView> {
@@ -840,6 +883,7 @@ impl EditorView {
             .flex_row()
             .items_center()
             .gap_2()
+            .h(px(VOICE_STRIP_ROW_HEIGHT))
             .child(div().font_weight(gpui::FontWeight::BOLD).child(state_label))
             .when(failed > 0, |el| {
                 el.child(div().child(format!("認識できなかった区間 {failed} 件")))
@@ -893,7 +937,7 @@ impl EditorView {
                 );
         }
 
-        let rows = segments.iter().take(8).map(|segment| {
+        let rows = segments.iter().take(VOICE_STRIP_MAX_ROWS).map(|segment| {
             let seq = segment.seq;
             let focused = focus == Some(seq);
             let label = format!("#{seq}  {}", segment.shown);
@@ -915,6 +959,7 @@ impl EditorView {
                 .flex()
                 .flex_col()
                 .gap_0p5()
+                .h(px(VOICE_STRIP_ROW_HEIGHT))
                 .child(
                     div()
                         .flex()
@@ -948,6 +993,9 @@ impl EditorView {
             div()
                 .id("voice-strip")
                 .debug_selector(|| "voice-strip".to_owned())
+                .flex_none()
+                .h(px(voice_strip_height(segments.len())))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1125,6 +1173,57 @@ mod tests {
         view.read_with(cx, |view, _| {
             view.voice_segments().iter().map(|segment| segment.seq).collect()
         })
+    }
+
+    #[test]
+    fn strip_height_grows_per_row_and_caps_at_eight() {
+        let header_only = voice_strip_height(0);
+        assert_eq!(header_only, 1.0 + 8.0 + VOICE_STRIP_ROW_HEIGHT);
+        assert_eq!(
+            voice_strip_height(1) - header_only,
+            VOICE_STRIP_GAP + VOICE_STRIP_ROW_HEIGHT
+        );
+        assert_eq!(voice_strip_height(8), voice_strip_height(20));
+        assert!(voice_strip_height(8) > voice_strip_height(7));
+    }
+
+    #[gpui::test]
+    fn the_strip_reserves_exactly_its_laid_out_height(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = untitled(cx, "", 0);
+        // The helper has begun a session: the header-only strip is shown.
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.voice_strip_reserved_height(), voice_strip_height(0));
+        });
+        let plain = view.read_with(cx, |view, _| {
+            600.0 - view.theme.header_height - view.theme.footer_height
+        });
+        let mut feed = Feed(1);
+        feed.start(&view, cx);
+        for seq in 1..=10 {
+            feed.raw(&view, cx, seq, "音声");
+            let reserved = view.read_with(cx, |view, _| view.voice_strip_reserved_height());
+            assert_eq!(reserved, voice_strip_height(seq as usize));
+            let bounds = cx.debug_bounds("voice-strip").expect("strip is shown");
+            assert_eq!(f32::from(bounds.size.height), reserved);
+            let viewport = view.read_with(cx, |view, _| view.viewport_height);
+            assert_eq!(viewport, plain - reserved);
+            // The body ends where the strip begins.
+            let body = cx.debug_bounds("editor-body");
+            if let Some(body) = body {
+                assert!(
+                    (f32::from(body.bottom()) - f32::from(bounds.top())).abs() < 0.5,
+                    "body bottom {:?} vs strip top {:?}",
+                    body.bottom(),
+                    bounds.top()
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_reservation_is_zero_when_the_setting_is_off(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open_view(cx, SessionSet::with_untitled("", "Untitled"), false);
+        view.read_with(cx, |view, _| assert_eq!(view.voice_strip_reserved_height(), 0.0));
     }
 
     #[gpui::test]
