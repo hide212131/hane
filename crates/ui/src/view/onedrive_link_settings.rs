@@ -155,7 +155,7 @@ impl EditorView {
                             }),
                     )
             });
-        let add_view = view;
+        let add_view = view.clone();
         div()
             .flex()
             .flex_col()
