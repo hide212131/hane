@@ -589,10 +589,10 @@ pub fn plan_list_edit(
             if indent_keeps_empty_item(&source, projection, item, previous, &plan) {
                 return Ok(ListEditPlanResult::Handled(plan));
             }
-            if let Some(fallback) = blank_line_indent_fallback(&source, item, &plan) {
-                if indent_keeps_empty_item(&source, projection, item, previous, &fallback) {
-                    return Ok(ListEditPlanResult::Handled(fallback));
-                }
+            if let Some(fallback) = blank_line_indent_fallback(&source, item, &plan)
+                && indent_keeps_empty_item(&source, projection, item, previous, &fallback)
+            {
+                return Ok(ListEditPlanResult::Handled(fallback));
             }
             Ok(ListEditPlanResult::Handled(MarkdownEditPlan::NoOp {
                 selection_after: selection,
@@ -800,7 +800,7 @@ fn indent_keeps_empty_item(
     // marker sits after it.
     let terminator_skip = if replacement.starts_with("\r\n") {
         2
-    } else if replacement.starts_with('\n') {
+    } else if replacement.starts_with('\n') || replacement.starts_with('\r') {
         1
     } else {
         0
@@ -3335,12 +3335,35 @@ mod tests {
             ListEditIntent::Indent,
         )
         .unwrap();
-        if let ListEditPlanResult::Handled(MarkdownEditPlan::Replace { replacement, .. }) = result {
-            assert!(
-                !replacement.starts_with('\n') && !replacement.starts_with("\r\n"),
-                "{replacement:?}"
-            );
-        }
+        assert_eq!(
+            result,
+            ListEditPlanResult::Handled(MarkdownEditPlan::NoOp {
+                selection_after: SourceSelection::caret(SourceOffset(text.len())),
+            })
+        );
+    }
+
+    #[test]
+    fn indent_of_vetoed_empty_item_in_cr_only_document_is_replaced() {
+        use crate::NodeKind;
+
+        let text = "- abc\r- ";
+        let (edited, _) = replacement(text, text.len(), ListEditIntent::Indent);
+        assert!(edited.starts_with("- abc\r\r"), "{edited:?}");
+        assert!(!edited.contains('\n'), "{edited:?}");
+        let parsed = parse_document(Revision(1), SourceRange::new(0, edited.len()), &edited);
+        assert!(
+            !parsed
+                .tree
+                .blocks()
+                .any(|(_, block)| matches!(block.kind, NodeKind::Heading(_))),
+            "{edited:?}"
+        );
+        let items = reparsed_items(&edited);
+        let last = items.last().unwrap();
+        assert!(last.is_parser_item, "{edited:?}");
+        assert_eq!(last.depth, 2, "{edited:?}");
+        assert_eq!(items[0].depth, 1, "{edited:?}");
     }
 
     #[test]
