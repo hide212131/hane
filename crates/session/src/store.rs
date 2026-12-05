@@ -275,6 +275,11 @@ pub struct Settings {
     /// context (`voice_document_context` key). Off until the user turns it on;
     /// nothing is sent to the engine's cloud polish otherwise.
     pub voice_document_context: bool,
+    /// Hand-registered OneDrive / SharePoint link mappings
+    /// (`onedrive_link_mappings` key, Issue #815): a JSON array kept as text.
+    /// The UI crate parses it; a broken value is treated as empty there, so it
+    /// never disturbs the other settings. Empty (or missing) means none.
+    pub onedrive_link_mappings: String,
 }
 
 impl Default for Settings {
@@ -302,6 +307,7 @@ impl Default for Settings {
             voice_composition: false,
             voice_engine_path: None,
             voice_document_context: false,
+            onedrive_link_mappings: String::new(),
         }
     }
 }
@@ -720,6 +726,11 @@ impl SettingsRepository for FileStateStore {
             contents.push_str(&escape_line(&settings.body_font_family));
             contents.push('\n');
         }
+        if !settings.onedrive_link_mappings.is_empty() {
+            contents.push_str("onedrive_link_mappings=");
+            contents.push_str(&escape_line(&settings.onedrive_link_mappings));
+            contents.push('\n');
+        }
         if let Some(folder) = &settings.default_folder {
             contents.push_str("default_folder=");
             contents.push_str(&escape_line(&folder.to_string_lossy()));
@@ -796,6 +807,8 @@ fn settings_from_read(read: io::Result<String>) -> Settings {
                     settings.voice_engine_path = (!path.is_empty()).then(|| PathBuf::from(path));
                 } else if let Some(value) = line.strip_prefix("voice_document_context=") {
                     settings.voice_document_context = value == "true";
+                } else if let Some(value) = line.strip_prefix("onedrive_link_mappings=") {
+                    settings.onedrive_link_mappings = unescape_line(value);
                 }
             }
             if settings.voice_composition {
@@ -1171,6 +1184,7 @@ mod tests {
             voice_composition: false,
             voice_engine_path: None,
             voice_document_context: false,
+            onedrive_link_mappings: r#"[{"local":"C:\\a","url":"https://x/a"}]"#.to_owned(),
         };
         SettingsRepository::store(&store, &settings).unwrap();
         assert_eq!(
@@ -1394,6 +1408,7 @@ mod tests {
                     voice_composition: false,
                     voice_engine_path: None,
                     voice_document_context: false,
+                    onedrive_link_mappings: String::new(),
                 })
                 .unwrap();
         }
