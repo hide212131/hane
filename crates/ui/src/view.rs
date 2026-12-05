@@ -107,6 +107,7 @@ mod ai_settings;
 mod background_parse;
 mod basic_editing_keys;
 mod body_font_settings;
+mod onedrive_link_settings;
 mod clipboard;
 mod content_search;
 mod document_find;
@@ -1236,6 +1237,9 @@ pub struct EditorView {
     /// The body font input of the settings screen, created on first open.
     body_font_input: Option<gpui::Entity<gpui_component::input::InputState>>,
     _body_font_input_subscription: Option<Subscription>,
+    /// The rows of the OneDrive/SharePoint mapping card (Issue #815),
+    /// rebuilt from the saved setting whenever the settings screen opens.
+    onedrive_link_rows: Vec<onedrive_link_settings::OneDriveLinkRow>,
     /// The unsnapped zoom level accumulated from the current gesture stream.
     /// `zoom` is the effective display value and may stay at 1.0 while this
     /// crosses the snap band; keeping the raw value prevents small deltas from
