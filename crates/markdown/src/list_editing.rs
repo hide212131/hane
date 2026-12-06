@@ -3323,7 +3323,7 @@ mod tests {
     }
 
     #[test]
-    fn indent_of_vetoed_empty_item_in_quote_is_not_given_a_blank_line() {
+    fn indent_of_empty_item_in_quote_keeps_the_existing_plan_without_a_blank_line() {
         let text = "> - abc\n> - ";
         let source_range = SourceRange::new(0, text.len());
         let parsed = parse_document(Revision(1), source_range, text);
@@ -3337,10 +3337,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             result,
-            ListEditPlanResult::Handled(MarkdownEditPlan::NoOp {
-                selection_after: SourceSelection::caret(SourceOffset(text.len())),
+            ListEditPlanResult::Handled(MarkdownEditPlan::Replace {
+                range: SourceRange::new(8, 12),
+                replacement: "    > - ".to_string(),
+                selection_after: SourceSelection::caret(SourceOffset(16)),
             })
         );
+        let edited = format!("{}{}{}", &text[..8], "    > - ", &text[12..]);
+        assert_eq!(edited, "> - abc\n    > - ");
+        assert!(!edited.contains("\n\n"));
     }
 
     #[test]
