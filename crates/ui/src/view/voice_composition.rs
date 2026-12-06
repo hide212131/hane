@@ -16,13 +16,16 @@
 use super::*;
 use hane_editor::{
     EndStatus, PolishMode, PolishResult, RawStatus, VoiceApply,
-    VoiceEnvelope, VoiceError, VoiceEvent,
+    VoiceEnvelope, VoiceError, VoiceEvent, VoiceReason, VoiceStats,
 };
 use hane_presentation::{VirtualInsert, splice_virtual_text};
 use hane_voice::{Context as VoiceContext, Failure, Inbound, VoiceControl};
 use std::sync::Arc;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
+
+/// Shown in the strip once the first `segment.raw` of a recording arrived.
+const VOICE_RECORDING_STATUS: &str = "録音中…";
 
 /// The fixed script the debug command feeds in.
 const SCRIPT_LAST_SEQ: u64 = 4;
@@ -106,6 +109,8 @@ struct EngineRun {
     session_id: String,
     /// `capture.stop` was sent: the remaining results are being drained.
     stopping: bool,
+    /// The first `segment.raw` arrived: the strip shows the recording.
+    receiving: bool,
 }
 
 /// The application's hook for the control channel that lets another process
@@ -150,6 +155,8 @@ pub(super) struct VoiceViewState {
     script: Option<ScriptRun>,
     /// A short message for the strip, e.g. why an operation did nothing.
     status: Option<String>,
+    /// Record counts, kept across sessions (`reset` leaves them alone).
+    stats: VoiceStats,
 }
 
 impl VoiceViewState {
@@ -174,6 +181,8 @@ struct SegmentView {
     text: String,
     /// The sentence the segment currently shows (without its separator).
     shown: String,
+    /// Why the polish failed, when it did.
+    polish_failure: Option<&'static str>,
 }
 
 impl EditorView {
@@ -231,6 +240,10 @@ impl EditorView {
     /// Drops the session of the document that owns it and clears the view's
     /// share of the state.
     fn voice_cancel_everywhere(&mut self) {
+        self.voice_cancel_everywhere_for(VoiceReason::Cancelled);
+    }
+
+    fn voice_cancel_everywhere_for(&mut self, reason: VoiceReason) {
         // A recording on the engine ends with the local session: the local side
         // stops listening now, the engine is told once.
         if let Some(run) = self.voice.engine.take()
@@ -238,13 +251,37 @@ impl EditorView {
         {
             control.cancel(&run.session_id);
         }
-        if let Some((id, _)) = self.voice.owner.take()
+        let owner = self.voice.owner.take().map(|(id, _)| id);
+        if let Some(id) = owner
             && let Some(session) = self.sessions.get_mut(id)
         {
-            session.editor_mut().voice_cancel();
+            session.editor_mut().voice_cancel_for(reason);
         }
-        self.sessions.active_mut().editor_mut().voice_cancel();
+        self.sessions.active_mut().editor_mut().voice_cancel_for(reason);
+        self.voice_collect_records(owner);
         self.voice.reset();
+    }
+
+    /// Takes the diagnostic records of the editors a voice session may have
+    /// run in, writes them out (session and segment numbers and reasons, never
+    /// text) and adds them to the counts that last across sessions.
+    fn voice_collect_records(&mut self, owner: Option<SessionId>) {
+        let mut records = Vec::new();
+        if let Some(id) = owner
+            && let Some(session) = self.sessions.get_mut(id)
+        {
+            records.extend(session.editor_mut().voice_take_records());
+        }
+        records.extend(self.sessions.active_mut().editor_mut().voice_take_records());
+        for record in &records {
+            eprintln!("{}", record.line());
+            self.voice.stats.add(record);
+        }
+    }
+
+    /// The counts of voice records since Hane started, for failure trends.
+    pub fn voice_stats(&self) -> &VoiceStats {
+        &self.voice.stats
     }
 
     /// A document replaced the one on screen (tab switch, reload, folder
@@ -258,7 +295,7 @@ impl EditorView {
             self.sessions.active().generation(),
         );
         if (id, generation) != current {
-            self.voice_cancel_everywhere();
+            self.voice_cancel_everywhere_for(VoiceReason::GenerationChanged);
         }
     }
 
@@ -318,6 +355,7 @@ impl EditorView {
                         offset: segment.offset(),
                         text: segment.display_text(),
                         shown: segment.shown().to_owned(),
+                        polish_failure: segment.polish_failure_message(),
                     })
                     .collect()
             })
@@ -384,6 +422,7 @@ impl EditorView {
     /// Repaints after speech arrived, was polished or was dropped. The body
     /// text did not change, so this is not an edit.
     fn voice_after_display_change(&mut self, cx: &mut Context<Self>) {
+        self.voice_collect_records(self.voice.owner.map(|(id, _)| id));
         if self.sessions.active().editor().voice().is_none() {
             self.voice.focus = None;
             self.voice.stamps.clear();
@@ -482,7 +521,10 @@ impl EditorView {
                 self.voice_after_commit(next.filter(|next| *next != seq), cx);
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                self.voice_collect_records(self.voice.owner.map(|(id, _)| id));
+                false
+            }
         }
     }
 
@@ -670,6 +712,7 @@ impl EditorView {
                 self.voice.engine = Some(EngineRun {
                     session_id,
                     stopping: false,
+                    receiving: false,
                 });
                 self.voice.status = Some("音声エンジンを準備しています…".to_owned());
             }
@@ -700,14 +743,30 @@ impl EditorView {
                 let session_id = envelope.session_id.clone();
                 let started = matches!(envelope.event, VoiceEvent::SessionStart);
                 let ends = matches!(envelope.event, VoiceEvent::SessionEnd { .. });
+                let raw = matches!(envelope.event, VoiceEvent::SegmentRaw { .. });
                 match self.voice_apply_event(envelope, cx) {
                     Ok(_) => {
                         if started {
                             self.voice.status = None;
                         }
+                        if raw
+                            && let Some(run) = self.voice.engine.as_mut()
+                            && !run.receiving
+                        {
+                            // From the first segment.raw on, not after a fixed
+                            // span: the strip says a recording is running.
+                            run.receiving = true;
+                            if !run.stopping {
+                                self.voice.status = Some(VOICE_RECORDING_STATUS.to_owned());
+                            }
+                        }
                         if ends {
                             self.voice.engine = None;
+                            if self.voice.status.as_deref() == Some(VOICE_RECORDING_STATUS) {
+                                self.voice.status = None;
+                            }
                         }
+                        cx.notify();
                     }
                     Err(error) => {
                         // The editor already dropped the session. The recording
@@ -832,6 +891,15 @@ fn voice_toggle_outcome(before: Option<bool>, after: Option<bool>) -> VoiceToggl
     }
 }
 
+/// The strip's count of segments that gave no text, with the reason of the
+/// latest one. Silent segments are not counted.
+fn failed_label(failed: usize, reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!("認識できなかった区間 {failed} 件（{reason}）"),
+        None => format!("認識できなかった区間 {failed} 件"),
+    }
+}
+
 fn owning_line(bounds: &[(usize, usize)], offset: usize) -> Option<usize> {
     bounds
         .iter()
@@ -861,6 +929,10 @@ impl EditorView {
             .voice()
             .map(|voice| (voice.is_recording(), voice.failed_segments()))
             .unwrap_or_default();
+        let failed_reason = editor
+            .voice()
+            .and_then(|voice| voice.last_failure())
+            .map(|reason| reason.message());
         let mut segments = self.voice_segments();
         let active = self.sessions.active().editor().voice().is_some();
         if !active && notice.is_none() {
@@ -886,7 +958,7 @@ impl EditorView {
             .h(px(VOICE_STRIP_ROW_HEIGHT))
             .child(div().font_weight(gpui::FontWeight::BOLD).child(state_label))
             .when(failed > 0, |el| {
-                el.child(div().child(format!("認識できなかった区間 {failed} 件")))
+                el.child(div().child(failed_label(failed, failed_reason)))
             })
             .children(notice.map(|notice| div().text_color(rgb(theme.quote_foreground)).child(notice)));
         if let Some(run) = &self.voice.engine {
@@ -940,7 +1012,10 @@ impl EditorView {
         let rows = segments.iter().take(VOICE_STRIP_MAX_ROWS).map(|segment| {
             let seq = segment.seq;
             let focused = focus == Some(seq);
-            let label = format!("#{seq}  {}", segment.shown);
+            let label = match segment.polish_failure {
+                Some(why) => format!("#{seq}  {}（整形できませんでした: {why}）", segment.shown),
+                None => format!("#{seq}  {}", segment.shown),
+            };
             let pick = view.clone();
             let chip = div()
                 .id(("voice-segment", seq))
@@ -2369,5 +2444,50 @@ mod tests {
         let sent = control.contexts.lock().unwrap().last().cloned().unwrap().unwrap();
         assert!(sent.before.is_empty());
         assert_eq!(sent.after.chars().count(), 200);
+    }
+
+    #[test]
+    fn the_failed_label_names_the_reason_when_there_is_one() {
+        assert_eq!(failed_label(2, None), "認識できなかった区間 2 件");
+        assert_eq!(
+            failed_label(1, Some("処理に失敗しました")),
+            "認識できなかった区間 1 件（処理に失敗しました）"
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_end_keeps_candidates_and_records_them_across_sessions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = untitled(cx, "", 0);
+        let mut feed = Feed(1);
+        feed.start(&view, cx);
+        feed.raw(&view, cx, 1, "音声");
+        feed.send(
+            &view,
+            cx,
+            VoiceEvent::SessionEnd {
+                status: EndStatus::Failed {
+                    code: "timeout".into(),
+                },
+                last_seq: 1,
+            },
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.voice_segments().len(), 1);
+            assert!(view.editor().voice_notice().unwrap().contains("回収期限"));
+            assert_eq!(view.voice_stats().count("candidate_shown"), 1);
+            assert_eq!(view.voice_stats().count("session_failed:timeout"), 1);
+        });
+        view.update(cx, |view, cx| assert!(view.voice_commit(1, cx)));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.voice_stats().count("commit_applied"), 1);
+        });
+        assert_eq!(text_of(&view, cx), "音声");
+        // The counts stay when the next session starts.
+        view.update(cx, |view, cx| view.voice_debug_cancel(cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.voice_stats().count("commit_applied"), 1);
+        });
     }
 }
