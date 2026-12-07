@@ -23,8 +23,29 @@ pub(crate) fn resolve_link(path: &Path, mappings: &[LinkMapping]) -> Option<Stri
 /// detected ones.
 pub(crate) fn resolve_link_for_settings(path: &Path, manual_json: &str) -> Option<String> {
     let mut mappings = parse_manual_mappings(manual_json);
-    mappings.extend(auto_mappings());
+    mappings.extend(cached_auto_mappings());
     resolve_link(path, &mappings)
+}
+
+/// How long a detection result is reused. Menus resolve on every render while
+/// open, so the sync client's files are not re-read each frame.
+const AUTO_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+type AutoCache = Option<(std::time::Instant, Vec<LinkMapping>)>;
+
+/// `auto_mappings` with a short-lived cache. Only the automatic result is
+/// cached; hand-registered mappings are always read from the current settings.
+fn cached_auto_mappings() -> Vec<LinkMapping> {
+    static CACHE: std::sync::Mutex<AutoCache> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((at, mappings)) = cache.as_ref() {
+        if at.elapsed() < AUTO_CACHE_TTL {
+            return mappings.clone();
+        }
+    }
+    let mappings = auto_mappings();
+    *cache = Some((std::time::Instant::now(), mappings.clone()));
+    mappings
 }
 
 fn split_segments(text: &str, windows: bool) -> Vec<&str> {
@@ -43,11 +64,18 @@ fn same_segment(a: &str, b: &str, windows: bool) -> bool {
 
 fn resolve_link_with(path: &str, mappings: &[LinkMapping], windows: bool) -> Option<String> {
     let path_segments = split_segments(path, windows);
+    // An unresolved `..` could escape the root, so it never matches.
+    if path_segments.contains(&"..") {
+        return None;
+    }
     let mut best: Option<(usize, &LinkMapping)> = None;
     for mapping in mappings {
         let root = mapping.local_root.to_string_lossy();
         let root_segments = split_segments(&root, windows);
-        if root_segments.is_empty() || mapping.url_root.trim().is_empty() {
+        if root_segments.is_empty()
+            || root_segments.contains(&"..")
+            || mapping.url_root.trim().is_empty()
+        {
             continue;
         }
         if root_segments.len() > path_segments.len() {
@@ -163,10 +191,8 @@ pub(crate) fn auto_mappings() -> Vec<LinkMapping> {
 #[cfg(any(windows, test))]
 fn decode_ini(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
+        let (pairs, _) = rest.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         return String::from_utf16_lossy(&units);
     }
     let text = String::from_utf8_lossy(bytes);
@@ -176,8 +202,8 @@ fn decode_ini(bytes: &[u8]) -> String {
 /// Builds mappings from one sync-client `.ini`. Tolerant by design: it looks
 /// for local mount paths in `libraryScope` lines and for web roots in
 /// `DavUrlNamespace` values or `https://d.docs.live.net/<CID>` URLs, and pairs
-/// them only when the file offers the same number of each (so it never guesses
-/// between several candidates).
+/// them only when the file offers exactly one of each (so it never guesses
+/// between several candidates; several of either gives an empty list).
 #[cfg(any(windows, test))]
 fn mappings_from_ini(contents: &str) -> Vec<LinkMapping> {
     let mut locals: Vec<String> = Vec::new();
@@ -197,14 +223,14 @@ fn mappings_from_ini(contents: &str) -> Vec<LinkMapping> {
         } else if key == "davurlnamespace" {
             let url = value.trim().trim_matches('"').trim();
             if url.to_lowercase().starts_with("https://") {
-                push_unique(&mut urls, url.to_owned());
+                push_unique_url(&mut urls, url.to_owned());
             }
         }
         for url in personal_urls(value) {
-            push_unique(&mut urls, url);
+            push_unique_url(&mut urls, url);
         }
     }
-    if locals.is_empty() || locals.len() != urls.len() {
+    if locals.len() != 1 || urls.len() != 1 {
         return Vec::new();
     }
     locals
@@ -224,6 +250,18 @@ fn push_unique(list: &mut Vec<String>, value: String) {
     }
 }
 
+/// Like `push_unique`, but URLs differing only by a trailing `/` are the same.
+#[cfg(any(windows, test))]
+fn push_unique_url(list: &mut Vec<String>, value: String) {
+    let normalized = value.trim_end_matches('/');
+    if !list
+        .iter()
+        .any(|existing| existing.trim_end_matches('/') == normalized)
+    {
+        list.push(value);
+    }
+}
+
 #[cfg(any(windows, test))]
 fn looks_like_local_path(text: &str) -> bool {
     let text = text.trim();
@@ -239,7 +277,8 @@ fn looks_like_local_path(text: &str) -> bool {
 #[cfg(any(windows, test))]
 fn personal_urls(value: &str) -> Vec<String> {
     const PREFIX: &str = "https://d.docs.live.net/";
-    let lower = value.to_lowercase();
+    // ASCII-only so byte offsets in `lower` stay valid for `value`.
+    let lower = value.to_ascii_lowercase();
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(offset) = lower[from..].find(PREFIX) {
@@ -431,6 +470,45 @@ mod tests {
             "libraryScope = \"C:\\a\" \"C:\\b\"\nDavUrlNamespace = https://x.sharepoint.com/a\n"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn unresolved_parent_segments_never_match() {
+        let mappings = [mapping("/sync", "https://example.com/lib")];
+        assert_eq!(resolve("/sync/../etc/x.md", &mappings, false), None);
+        assert_eq!(resolve("/sync/a/../x.md", &mappings, false), None);
+        let escaping = [mapping("/sync/..", "https://example.com/lib")];
+        assert_eq!(resolve("/sync/../x.md", &escaping, false), None);
+    }
+
+    #[test]
+    fn urls_differing_by_trailing_slash_are_one_candidate() {
+        let ini = "libraryScope = \"C:\\a\"\n\
+            DavUrlNamespace = https://x.sharepoint.com/a/\n\
+            other = https://x.sharepoint.com/a\n\
+            DavUrlNamespace = https://x.sharepoint.com/a\n";
+        assert_eq!(
+            mappings_from_ini(ini),
+            vec![mapping("C:\\a", "https://x.sharepoint.com/a/")]
+        );
+    }
+
+    #[test]
+    fn several_candidates_on_both_sides_give_nothing() {
+        let ini = "libraryScope = \"C:\\a\" \"C:\\b\"\n\
+            DavUrlNamespace = https://x.sharepoint.com/a\n\
+            DavUrlNamespace = https://x.sharepoint.com/b\n";
+        assert!(mappings_from_ini(ini).is_empty());
+    }
+
+    #[test]
+    fn personal_urls_survive_non_ascii_case_changes() {
+        // `İ` lowercases to a longer string; byte offsets must stay valid.
+        let value = "İİ https://D.docs.live.net/ABC123 end";
+        assert_eq!(
+            personal_urls(value),
+            vec!["https://d.docs.live.net/ABC123".to_owned()]
+        );
     }
 
     #[test]

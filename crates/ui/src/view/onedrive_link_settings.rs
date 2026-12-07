@@ -105,6 +105,16 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Whether one of the card's inputs owns the keyboard focus, so Escape
+    /// stays with the input instead of leaving the settings screen.
+    pub(super) fn onedrive_link_input_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.onedrive_link_rows.iter().any(|row| {
+            [&row.local, &row.url]
+                .into_iter()
+                .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        })
+    }
+
     fn add_onedrive_link_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let row = self.new_onedrive_link_row("", "", window, cx);
         self.onedrive_link_rows.push(row);

@@ -116,6 +116,7 @@ impl EditorView {
             SettingsCategory::Network if self.network_settings.input_has_focus(window, cx) => {
                 return;
             }
+            _ if self.onedrive_link_input_has_focus(window, cx) => return,
             _ => {}
         }
         self.request_leave_settings(window, cx);
@@ -977,7 +978,7 @@ impl EditorView {
                                     .text_color(rgb(self.theme.quote_foreground))
                                     .child(
                                         "自動で判定できないフォルダを、ローカルのパスと Web 側の URL で登録します。\
-                                         手登録は自動判定より優先されます。",
+                                         同じフォルダを指す場合は、手登録が自動判定より優先されます。",
                                     ),
                             )
                             .child(onedrive_link_controls),
