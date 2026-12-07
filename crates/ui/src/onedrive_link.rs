@@ -38,10 +38,10 @@ type AutoCache = Option<(std::time::Instant, Vec<LinkMapping>)>;
 fn cached_auto_mappings() -> Vec<LinkMapping> {
     static CACHE: std::sync::Mutex<AutoCache> = std::sync::Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, mappings)) = cache.as_ref() {
-        if at.elapsed() < AUTO_CACHE_TTL {
-            return mappings.clone();
-        }
+    if let Some((at, mappings)) = cache.as_ref()
+        && at.elapsed() < AUTO_CACHE_TTL
+    {
+        return mappings.clone();
     }
     let mappings = auto_mappings();
     *cache = Some((std::time::Instant::now(), mappings.clone()));

@@ -978,7 +978,7 @@ impl EditorView {
                                     .text_color(rgb(self.theme.quote_foreground))
                                     .child(
                                         "自動で判定できないフォルダを、ローカルのパスと Web 側の URL で登録します。\
-                                         同じフォルダを指す場合は、手登録が自動判定より優先されます。",
+                                         同じフォルダを指す場合は、手登録が優先されます。",
                                     ),
                             )
                             .child(onedrive_link_controls),
