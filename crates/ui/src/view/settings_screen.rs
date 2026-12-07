@@ -57,6 +57,7 @@ impl EditorView {
         self.network_settings
             .begin_settings_session(&self.settings.network);
         self.begin_body_font_settings(window, cx);
+        self.begin_onedrive_link_settings(window, cx);
         self.settings_error = None;
         self.default_folder_error = None;
         self.file_context_menu_generation = self.file_context_menu_generation.wrapping_add(1);
@@ -115,6 +116,7 @@ impl EditorView {
             SettingsCategory::Network if self.network_settings.input_has_focus(window, cx) => {
                 return;
             }
+            _ if self.onedrive_link_input_has_focus(window, cx) => return,
             _ => {}
         }
         self.request_leave_settings(window, cx);
@@ -848,6 +850,7 @@ impl EditorView {
                 .gap_2()
         };
         let body_font_controls = self.body_font_controls(cx);
+        let onedrive_link_controls = self.onedrive_link_controls(cx);
         div()
             .flex()
             .flex_col()
@@ -962,6 +965,23 @@ impl EditorView {
                                     .child("本文フォント"),
                             )
                             .child(body_font_controls),
+                    )
+                    .child(
+                        card("settings-onedrive-link-card")
+                            .child(
+                                div()
+                                    .text_color(rgb(self.theme.quote_foreground))
+                                    .child("OneDrive/SharePoint リンク"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(self.theme.quote_foreground))
+                                    .child(
+                                        "自動で判定できないフォルダを、ローカルのパスと Web 側の URL で登録します。\
+                                         同じフォルダを指す場合は、手登録が優先されます。",
+                                    ),
+                            )
+                            .child(onedrive_link_controls),
                     ),
             )
             .child(

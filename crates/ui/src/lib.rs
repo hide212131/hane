@@ -23,6 +23,7 @@ mod input_mode;
 mod instrument;
 mod line;
 mod mermaid;
+mod onedrive_link;
 mod paper_texture;
 mod proxy_secret;
 mod ranges;

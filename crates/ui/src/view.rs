@@ -107,6 +107,7 @@ mod ai_settings;
 mod background_parse;
 mod basic_editing_keys;
 mod body_font_settings;
+mod onedrive_link_settings;
 mod clipboard;
 mod content_search;
 mod document_find;
@@ -1236,6 +1237,9 @@ pub struct EditorView {
     /// The body font input of the settings screen, created on first open.
     body_font_input: Option<gpui::Entity<gpui_component::input::InputState>>,
     _body_font_input_subscription: Option<Subscription>,
+    /// The rows of the OneDrive/SharePoint mapping card (Issue #815),
+    /// rebuilt from the saved setting whenever the settings screen opens.
+    onedrive_link_rows: Vec<onedrive_link_settings::OneDriveLinkRow>,
     /// The unsnapped zoom level accumulated from the current gesture stream.
     /// `zoom` is the effective display value and may stay at 1.0 while this
     /// crosses the snap band; keeping the raw value prevents small deltas from
@@ -2630,6 +2634,27 @@ impl EditorView {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
         self.status = Some("フルパスをコピーしました".to_owned());
+        cx.notify();
+    }
+
+    /// The OneDrive / SharePoint direct link for `path`, when a hand-registered
+    /// or automatically detected synced folder contains it (Issue #815).
+    fn onedrive_link_for(&self, path: &Path) -> Option<String> {
+        crate::onedrive_link::resolve_link_for_settings(
+            path,
+            &self.settings.onedrive_link_mappings,
+        )
+    }
+
+    fn copy_onedrive_link(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.file_tab_context_menu = None;
+        let Some(url) = path.and_then(|path| self.onedrive_link_for(&path)) else {
+            self.status = Some("OneDrive/SharePoint リンクを作成できません".to_owned());
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.status = Some("OneDrive/SharePoint リンクをコピーしました".to_owned());
         cx.notify();
     }
 
@@ -6326,6 +6351,19 @@ impl EditorView {
             )
         };
 
+        let onedrive_path = path
+            .clone()
+            .filter(|path| self.onedrive_link_for(path).is_some());
+        let onedrive_item = onedrive_path.map(|onedrive_path| {
+            self.file_tab_context_menu_item(
+                "file-tab-context-copy-onedrive-link",
+                "OneDrive/SharePoint リンクをコピー",
+                true,
+                cx,
+                move |view, _, _, cx| view.copy_onedrive_link(Some(onedrive_path.clone()), cx),
+            )
+        });
+
         let copy_path = path;
         let copy_item = self.file_tab_context_menu_item(
             "file-tab-context-copy-path",
@@ -6379,6 +6417,7 @@ impl EditorView {
         let menu_element = menu_element.child(reveal_item);
         menu_element
             .child(copy_item)
+            .children(onedrive_item)
             .child(save_as_item)
             .child(close_item)
     }
@@ -17010,6 +17049,96 @@ mod tests {
             assert!(view.file_tab_context_menu.is_none());
             assert_eq!(view.status.as_deref(), Some("フルパスをコピーしました"));
         });
+    }
+
+    #[gpui::test]
+    fn copying_a_file_tabs_onedrive_link_writes_the_resolved_url(cx: &mut gpui::TestAppContext) {
+        let path = PathBuf::from("同期 フォルダ/日本語 ノート.md");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let sessions = SessionSet::with_loaded(LoadedFile {
+                document: RopeBuffer::from_text("body\n"),
+                identity: hane_session::FileIdentity::lexical(path),
+                stamp: None,
+                fingerprint: None,
+            });
+            let mut view = EditorView::from_sessions(
+                sessions,
+                Arc::new(OsFileService),
+                StateStores::memory(),
+                cx,
+            );
+            view.settings.onedrive_link_mappings =
+                r#"[{"local":"同期 フォルダ","url":"https://d.docs.live.net/ABC/"}]"#.to_owned();
+            view
+        });
+        cx.simulate_resize(gpui::size(px(640.0), px(240.0)));
+        cx.run_until_parked();
+
+        let tab = cx
+            .debug_bounds("file-tab-first")
+            .expect("file tab rendered");
+        cx.simulate_mouse_down(tab.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(tab.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        let item = cx
+            .debug_bounds("file-tab-context-copy-onedrive-link")
+            .expect("onedrive link item rendered");
+        cx.simulate_click(item.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(
+                "https://d.docs.live.net/ABC/%E6%97%A5%E6%9C%AC%E8%AA%9E%20%E3%83%8E%E3%83%BC%E3%83%88.md"
+                    .to_owned()
+            )
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.file_tab_context_menu.is_none());
+            assert_eq!(
+                view.status.as_deref(),
+                Some("OneDrive/SharePoint リンクをコピーしました")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn onedrive_link_item_is_absent_for_a_path_outside_every_mapping(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let path = PathBuf::from("elsewhere/note.md");
+        let (_view, cx) = cx.add_window_view(|_, cx| {
+            let sessions = SessionSet::with_loaded(LoadedFile {
+                document: RopeBuffer::from_text("body\n"),
+                identity: hane_session::FileIdentity::lexical(path),
+                stamp: None,
+                fingerprint: None,
+            });
+            let mut view = EditorView::from_sessions(
+                sessions,
+                Arc::new(OsFileService),
+                StateStores::memory(),
+                cx,
+            );
+            view.settings.onedrive_link_mappings =
+                r#"[{"local":"synced","url":"https://example.com/lib"}]"#.to_owned();
+            view
+        });
+        cx.simulate_resize(gpui::size(px(640.0), px(240.0)));
+        cx.run_until_parked();
+
+        let tab = cx
+            .debug_bounds("file-tab-first")
+            .expect("file tab rendered");
+        cx.simulate_mouse_down(tab.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(tab.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("file-tab-context-copy-path").is_some());
+        assert!(cx
+            .debug_bounds("file-tab-context-copy-onedrive-link")
+            .is_none());
     }
 
     #[gpui::test]
