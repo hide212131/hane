@@ -323,8 +323,7 @@ impl EditorView {
                 "Hane 同梱のクライアント ID を使います。別の ID を使う場合だけ入力してください"
             }
             ClientIdSource::Missing => {
-                "Hane 同梱のクライアント ID がまだないため、サインインするにはクライアント ID の入力が必要です。\
-                 Microsoft Entra のアプリ登録で発行したクライアント ID を入力してください"
+                "サインインにはクライアント ID の入力が必要です"
             }
         }
     }

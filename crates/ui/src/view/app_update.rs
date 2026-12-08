@@ -3093,7 +3093,14 @@ mod tests {
         let mut idle = AppUpdateSnapshot::idle("0.26.0");
         idle.diagnostics_available = true;
         let controller = FakeController::with_diagnostics(idle, "diagnostics-fixture\nstage=check");
-        let (view, cx) = cx.add_window_view(|_, cx| EditorView::new("body\n", "Untitled", cx));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            EditorView::from_sessions(
+                SessionSet::with_untitled("body\n", "Untitled"),
+                Arc::new(OsFileService),
+                StateStores::memory(),
+                cx,
+            )
+        });
         let attached: Arc<dyn AppUpdateController> = controller.clone();
         view.update(cx, |view, _| view.attach_app_update(Some(attached)));
         open_general_settings(&view, cx);

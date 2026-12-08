@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use hane_ui::{GraphHttp, GraphHttpReply};
-use hane_update::download::{BodyReader, Request, Response};
+use hane_update::download::{Request, Response};
 
 use crate::https_transport::{LazyHttpsTransport, NetworkProvider};
 
