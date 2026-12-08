@@ -238,6 +238,7 @@ impl EditorView {
             pending_new_folders: HashSet::new(),
             folder_trash_in_flight: None,
             inline_rename_input_bounds: None,
+            sidebar_move_pending: false,
             _quit_subscription: quit_subscription,
             editor_mode: EditorMode::default(),
             caret_input_mode: active_keyboard_input_mode(),

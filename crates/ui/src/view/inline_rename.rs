@@ -466,18 +466,45 @@ impl EditorView {
             rename.pending = true;
         }
         self.status = Some("Renaming…".to_owned());
+        self.spawn_inline_rename_attempt(
+            InlineRenameOperation::Rename,
+            from,
+            target,
+            kind,
+            tickets,
+            cx,
+        );
+    }
+
+    /// Starts the filesystem rename shared by inline rename and sidebar
+    /// drag-and-drop move, and routes its result into `finish_inline_rename`.
+    pub(super) fn spawn_inline_rename_attempt(
+        &mut self,
+        operation: InlineRenameOperation,
+        from: PathBuf,
+        target: PathBuf,
+        kind: InlineRenameKind,
+        tickets: Vec<(SessionId, SaveTicket)>,
+        cx: &mut Context<Self>,
+    ) {
         let files = self.files.clone();
         let operation_from = from.clone();
         let operation_target = target.clone();
-        // The rename only ever changes the final path component (`target`
-        // above is always `parent.join(file_name)`), so the containing
-        // folder is the same before and after it lands; computed now, off
-        // the tree the rename was requested against.
-        let ancestor_folders = self
+        // The containing folders whose own modified time changes with the
+        // rename: the old parent, and for a move also the new parent.
+        // Computed now, off the tree the rename was requested against.
+        let mut ancestor_folders = self
             .work_folder
             .as_ref()
             .map(|folder| folder.ancestor_folder_paths(&from))
             .unwrap_or_default();
+        if let Some(folder) = self.work_folder.as_ref() {
+            for path in folder.ancestor_folder_paths(&target) {
+                if !ancestor_folders.contains(&path) {
+                    ancestor_folders.push(path);
+                }
+            }
+        }
         cx.spawn(async move |view, cx| {
             let (result, ancestors) = cx
                 .background_executor()
@@ -502,6 +529,7 @@ impl EditorView {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 let attempt = InlineRenameAttempt {
+                    operation,
                     from,
                     target,
                     kind,
@@ -522,12 +550,17 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let InlineRenameAttempt {
+            operation,
             from,
             target,
             kind,
             tickets,
             ancestors,
         } = attempt;
+        let is_move = operation == InlineRenameOperation::Move;
+        if is_move {
+            self.sidebar_move_pending = false;
+        }
         let mut queued_saves = Vec::new();
         for (id, ticket) in tickets {
             if let Some(session) = self.sessions.get_mut(id) {
@@ -571,7 +604,8 @@ impl EditorView {
                 if let Err(error) = self.stores.recent_files().store(&self.recent) {
                     self.status = Some(format!("Recent files failed: {error}"));
                 } else {
-                    self.status = Some("Renamed".to_owned());
+                    let done = if is_move { "Moved" } else { "Renamed" };
+                    self.status = Some(done.to_owned());
                 }
                 // After the status above, so a pin save warning is not
                 // overwritten by it.
@@ -584,13 +618,19 @@ impl EditorView {
                     },
                     cx,
                 );
-                self.inline_rename = None;
+                if !is_move {
+                    self.inline_rename = None;
+                }
             }
             Err(error) => {
-                if let Some(rename) = self.inline_rename.as_mut() {
-                    rename.pending = false;
+                if is_move {
+                    self.status = Some(format!("Move failed: {error}"));
+                } else {
+                    if let Some(rename) = self.inline_rename.as_mut() {
+                        rename.pending = false;
+                    }
+                    self.status = Some(format!("Rename failed: {error}"));
                 }
-                self.status = Some(format!("Rename failed: {error}"));
             }
         }
         for (id, pending) in queued_saves {

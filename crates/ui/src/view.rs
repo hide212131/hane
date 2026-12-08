@@ -580,9 +580,19 @@ enum InlineRenameKind {
     Folder,
 }
 
+/// Which user operation produced an `InlineRenameAttempt`; both share the
+/// same filesystem rename and completion path and differ only in the status
+/// shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InlineRenameOperation {
+    Rename,
+    Move,
+}
+
 /// One sidebar inline-rename attempt's outcome-handling context, bundled so
 /// `finish_inline_rename` takes one argument instead of five.
 struct InlineRenameAttempt {
+    operation: InlineRenameOperation,
     from: PathBuf,
     target: PathBuf,
     kind: InlineRenameKind,
@@ -1088,6 +1098,9 @@ pub struct EditorView {
     /// this lets click-to-caret conversion use the same geometry the input
     /// just painted.
     inline_rename_input_bounds: Option<Bounds<Pixels>>,
+    /// True from the moment a sidebar drag-and-drop move is dispatched until
+    /// its completion is applied; blocks starting another drag or move.
+    sidebar_move_pending: bool,
     /// Keeps the app-quit draft flush (see `flush_pending_drafts`) alive for
     /// the life of the view; dropping it would cancel the hook.
     _quit_subscription: Subscription,

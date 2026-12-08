@@ -630,6 +630,15 @@ impl EditorView {
                             pinned,
                             cx,
                         );
+                        let can_drag = self.sidebar_drag_allowed() && !is_renaming;
+                        let drag_item = SidebarDragItem {
+                            path: path.clone(),
+                            kind: InlineRenameKind::File,
+                        };
+                        let drag_label = display_file_name(entry.file_name()).to_owned();
+                        let drag_background = self.theme.sidebar_active_background;
+                        let drag_foreground = self.theme.sidebar_foreground;
+                        let drop_path = path.clone();
                         let content = if is_renaming {
                             let trailing =
                                 file_row_trailing_slot(index, None, pin_slot, can_toggle_pin);
@@ -672,6 +681,20 @@ impl EditorView {
                             .items_center()
                             .rounded_sm()
                             .cursor_pointer()
+                            .when(can_drag, |element| {
+                                element.on_drag(drag_item, move |_, _, _, cx| {
+                                    cx.new(|_| SidebarDragPreview {
+                                        label: drag_label.clone(),
+                                        background: drag_background,
+                                        foreground: drag_foreground,
+                                    })
+                                })
+                            })
+                            .on_drop(cx.listener(
+                                move |view, item: &SidebarDragItem, _, cx| {
+                                    view.drop_sidebar_item_on_file_row(item, &drop_path, cx);
+                                },
+                            ))
                             .when(is_active, |element| {
                                 element.bg(rgb(self.theme.sidebar_active_background))
                             })
@@ -724,6 +747,16 @@ impl EditorView {
                                 .truncate()
                                 .child(folder.name().to_owned())
                         };
+                        let can_drag = self.sidebar_drag_allowed() && !is_renaming;
+                        let drag_item = SidebarDragItem {
+                            path: path.clone(),
+                            kind: InlineRenameKind::Folder,
+                        };
+                        let drag_label = folder.name().to_owned();
+                        let drag_background = self.theme.sidebar_active_background;
+                        let drag_foreground = self.theme.sidebar_foreground;
+                        let drop_path = path.clone();
+                        let highlight_path = path.clone();
                         let menu_path = path.clone();
                         let pin_relative = self.pin_relative(&path);
                         let pinned = pin_relative
@@ -762,6 +795,33 @@ impl EditorView {
                             .items_center()
                             .rounded_sm()
                             .cursor_pointer()
+                            .when(can_drag, |element| {
+                                element.on_drag(drag_item, move |_, _, _, cx| {
+                                    cx.new(|_| SidebarDragPreview {
+                                        label: drag_label.clone(),
+                                        background: drag_background,
+                                        foreground: drag_foreground,
+                                    })
+                                })
+                            })
+                            .drag_over::<SidebarDragItem>(move |style, item, _, _| {
+                                let valid = plan_sidebar_move(
+                                    &item.path,
+                                    item.kind,
+                                    &highlight_path,
+                                    |_| false,
+                                ) != SidebarMovePlan::NoOp;
+                                if valid {
+                                    style.bg(rgb(drag_background))
+                                } else {
+                                    style
+                                }
+                            })
+                            .on_drop(cx.listener(
+                                move |view, item: &SidebarDragItem, _, cx| {
+                                    view.drop_sidebar_item(item, drop_path.clone(), cx);
+                                },
+                            ))
                             .when(is_selected, |element| {
                                 element.bg(rgb(self.theme.sidebar_active_background))
                             })
@@ -958,6 +1018,9 @@ impl EditorView {
             .flex_1()
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
+            .on_drop(cx.listener(|view, item: &SidebarDragItem, _, cx| {
+                view.drop_sidebar_item_on_root(item, cx);
+            }))
             .on_scroll_wheel(cx.listener(|view, _, _, cx| view.show_sidebar_scrollbar_briefly(cx)))
             .children(inline_pin_rows)
             .child(root_row)
@@ -2290,6 +2353,158 @@ fn entry_icon(
     }
 }
 
+/// The tree row being dragged to a new folder.
+#[derive(Clone, Debug)]
+pub(super) struct SidebarDragItem {
+    path: PathBuf,
+    kind: InlineRenameKind,
+}
+
+/// The small label that follows the pointer while a row is dragged.
+struct SidebarDragPreview {
+    label: String,
+    background: u32,
+    foreground: u32,
+}
+
+impl Render for SidebarDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(self.background))
+            .text_color(rgb(self.foreground))
+            .child(self.label.clone())
+    }
+}
+
+/// What dropping a sidebar row on a folder should do.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum SidebarMovePlan {
+    Move(PathBuf),
+    NoOp,
+    NameConflict(PathBuf),
+}
+
+/// Decides the outcome of moving `from` into the folder `destination`.
+/// Dropping onto the item itself, a descendant folder (compared by path
+/// components, not string prefix) or the current parent does nothing; a name
+/// already taken in `destination` is a conflict and is never overwritten.
+pub(super) fn plan_sidebar_move(
+    from: &Path,
+    kind: InlineRenameKind,
+    destination: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> SidebarMovePlan {
+    if kind == InlineRenameKind::Folder && destination.starts_with(from) {
+        return SidebarMovePlan::NoOp;
+    }
+    if from.parent() == Some(destination) {
+        return SidebarMovePlan::NoOp;
+    }
+    let Some(name) = from.file_name() else {
+        return SidebarMovePlan::NoOp;
+    };
+    let target = destination.join(name);
+    if exists(&target) {
+        SidebarMovePlan::NameConflict(target)
+    } else {
+        SidebarMovePlan::Move(target)
+    }
+}
+
+impl EditorView {
+    /// Whether a new sidebar drag may start: not while a rename is being
+    /// edited or applied, nor while another move is being applied.
+    fn sidebar_drag_allowed(&self) -> bool {
+        self.inline_rename.is_none() && !self.sidebar_move_pending
+    }
+
+    /// Drop on a folder row (the folder itself) or a file row (its parent).
+    fn drop_sidebar_item(
+        &mut self,
+        item: &SidebarDragItem,
+        destination: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sidebar_drag_allowed() {
+            return;
+        }
+        let Some(folder) = self.work_folder.as_ref() else {
+            return;
+        };
+        let source_known = match item.kind {
+            InlineRenameKind::File => folder.entry_for_path(&item.path).is_some(),
+            InlineRenameKind::Folder => folder.children_at(&item.path).is_some(),
+        };
+        if !source_known || folder.children_at(&destination).is_none() {
+            return;
+        }
+        let plan = plan_sidebar_move(&item.path, item.kind, &destination, |path| {
+            folder.entry_for_path(path).is_some() || folder.children_at(path).is_some()
+        });
+        let target = match plan {
+            SidebarMovePlan::NoOp => return,
+            SidebarMovePlan::NameConflict(target) => {
+                let name = target
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.status = Some(format!("Move failed: {name} already exists"));
+                cx.notify();
+                return;
+            }
+            SidebarMovePlan::Move(target) => target,
+        };
+        let from = item.path.clone();
+        let kind = item.kind;
+        if self.loading_paths.iter().any(|path| match kind {
+            InlineRenameKind::File => path == &from,
+            InlineRenameKind::Folder => rebase_ui_path(path, &from, &from).is_some(),
+        }) || self.inline_rename_has_background_conflict(&from, kind)
+            || self.folder_trash_blocks(&destination, true)
+        {
+            self.status = Some("Move deferred while another operation is in progress".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(tickets) = self.reserve_inline_rename_tickets(&from, kind) else {
+            self.status = Some("Move deferred while a save is in progress".to_owned());
+            cx.notify();
+            return;
+        };
+        self.sidebar_move_pending = true;
+        self.status = Some("Moving…".to_owned());
+        self.spawn_inline_rename_attempt(
+            InlineRenameOperation::Move,
+            from,
+            target,
+            kind,
+            tickets,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn drop_sidebar_item_on_file_row(
+        &mut self,
+        item: &SidebarDragItem,
+        file: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(parent) = file.parent() {
+            self.drop_sidebar_item(item, parent.to_path_buf(), cx);
+        }
+    }
+
+    fn drop_sidebar_item_on_root(&mut self, item: &SidebarDragItem, cx: &mut Context<Self>) {
+        if let Some(root) = self.work_folder.as_ref().map(|folder| folder.root().to_path_buf()) {
+            self.drop_sidebar_item(item, root, cx);
+        }
+    }
+}
+
 /// Test-only measurement hook: the file row's own `sidebar-file` selector is
 /// shared by every row, so a non-interactive absolute child covering the row
 /// (padding included) registers per-row outer bounds. Nothing in non-test
@@ -2486,6 +2701,60 @@ fn draft_preview(session: &DocumentSession) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan(from: &str, kind: InlineRenameKind, dest: &str, existing: &[&str]) -> SidebarMovePlan {
+        plan_sidebar_move(Path::new(from), kind, Path::new(dest), |path| {
+            existing.iter().any(|existing| Path::new(existing) == path)
+        })
+    }
+
+    #[test]
+    fn move_plan_targets_destination_joined_with_source_name() {
+        assert_eq!(
+            plan("/w/a.md", InlineRenameKind::File, "/w/dir", &[]),
+            SidebarMovePlan::Move(PathBuf::from("/w/dir/a.md"))
+        );
+        assert_eq!(
+            plan("/w/dir/sub", InlineRenameKind::Folder, "/w", &[]),
+            SidebarMovePlan::Move(PathBuf::from("/w/sub"))
+        );
+    }
+
+    #[test]
+    fn move_plan_is_noop_for_self_descendant_and_current_parent() {
+        assert_eq!(
+            plan("/w/dir", InlineRenameKind::Folder, "/w/dir", &[]),
+            SidebarMovePlan::NoOp
+        );
+        assert_eq!(
+            plan("/w/dir", InlineRenameKind::Folder, "/w/dir/inner/deep", &[]),
+            SidebarMovePlan::NoOp
+        );
+        assert_eq!(
+            plan("/w/dir/a.md", InlineRenameKind::File, "/w/dir", &["/w/dir/a.md"]),
+            SidebarMovePlan::NoOp
+        );
+        assert_eq!(
+            plan("/w/dir", InlineRenameKind::Folder, "/w", &["/w/dir"]),
+            SidebarMovePlan::NoOp
+        );
+    }
+
+    #[test]
+    fn move_plan_compares_path_components_not_string_prefixes() {
+        assert_eq!(
+            plan("/w/dir", InlineRenameKind::Folder, "/w/dir2", &[]),
+            SidebarMovePlan::Move(PathBuf::from("/w/dir2/dir"))
+        );
+    }
+
+    #[test]
+    fn move_plan_reports_name_conflict_instead_of_overwriting() {
+        assert_eq!(
+            plan("/w/a.md", InlineRenameKind::File, "/w/dir", &["/w/dir/a.md"]),
+            SidebarMovePlan::NameConflict(PathBuf::from("/w/dir/a.md"))
+        );
+    }
 
     #[test]
     fn display_file_name_omits_only_a_trailing_md_extension() {
