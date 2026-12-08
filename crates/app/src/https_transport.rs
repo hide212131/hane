@@ -120,6 +120,20 @@ impl Transport for LazyHttpsTransport {
     }
 
     fn get(&self, request: &Request) -> Result<Response, TransportError> {
+        self.send(request, "GET", "", None)
+    }
+}
+
+impl LazyHttpsTransport {
+    /// Same route, trust store and deadlines as `get`, for another method
+    /// with extra header lines and a body (see [`HttpsTransport::send`]).
+    pub(crate) fn send(
+        &self,
+        request: &Request,
+        method: &str,
+        extra_head: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Response, TransportError> {
         let parts = self.shared.get_or_init(|| {
             native_tls_config().map(|config| SharedParts {
                 config,
@@ -134,7 +148,7 @@ impl Transport for LazyHttpsTransport {
                 lookup: Arc::new(system_lookup),
                 direct_port: HTTPS_PORT,
             }
-            .get(request),
+            .send(request, method, extra_head, body),
             Err(detail) => Err(failure(TransportFailure::Tls, detail.clone())),
         }
     }
@@ -859,6 +873,22 @@ impl HttpsTransport {
 
 impl Transport for HttpsTransport {
     fn get(&self, request: &Request) -> Result<Response, TransportError> {
+        self.send(request, "GET", "", None)
+    }
+}
+
+impl HttpsTransport {
+    /// One request with the given method. `extra_head` is a block of complete
+    /// `Name: value\r\n` lines (the caller keeps control characters out of it)
+    /// and `body` is sent with a `Content-Length`. A plain GET passes both
+    /// empty, which is exactly what [`Transport::get`] sends.
+    pub(crate) fn send(
+        &self,
+        request: &Request,
+        method: &str,
+        extra_head: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Response, TransportError> {
         let started = Instant::now();
         let deadline = Duration::from_millis(request.deadline_ms);
         let (host, path) = split_https_url(&request.url)?;
@@ -921,15 +951,23 @@ impl Transport for HttpsTransport {
         };
 
         let mut head_text = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: {}\r\n",
             request.user_agent, request.accept
         );
         if let Some(version) = request.api_version {
             head_text.push_str(&format!("X-GitHub-Api-Version: {version}\r\n"));
         }
+        head_text.push_str(extra_head);
+        if let Some(body) = body {
+            head_text.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
         head_text.push_str("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
         tls.inner
             .write_all(head_text.as_bytes())
+            .and_then(|()| match body {
+                Some(body) => tls.inner.write_all(body),
+                None => Ok(()),
+            })
             .and_then(|()| tls.inner.flush())
             .map_err(|error| map_io(&error))?;
 

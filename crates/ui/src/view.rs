@@ -1240,6 +1240,8 @@ pub struct EditorView {
     /// The rows of the OneDrive/SharePoint mapping card (Issue #815),
     /// rebuilt from the saved setting whenever the settings screen opens.
     onedrive_link_rows: Vec<onedrive_link_settings::OneDriveLinkRow>,
+    /// The Microsoft sign-in of that card (Issue #815 phase 2).
+    onedrive_auth: onedrive_link_settings::OneDriveAuthState,
     /// The unsnapped zoom level accumulated from the current gesture stream.
     /// `zoom` is the effective display value and may stay at 1.0 while this
     /// crosses the snap band; keeping the raw value prevents small deltas from

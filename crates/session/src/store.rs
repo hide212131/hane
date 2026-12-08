@@ -280,6 +280,13 @@ pub struct Settings {
     /// The UI crate parses it; a broken value is treated as empty there, so it
     /// never disturbs the other settings. Empty (or missing) means none.
     pub onedrive_link_mappings: String,
+    /// The share link scope (`onedrive_link_scope` key, Issue #815 phase 2):
+    /// `organization` or `anonymous`, kept as text. The UI crate parses it; an
+    /// empty, missing or unknown value means `organization`.
+    pub onedrive_link_scope: String,
+    /// An override of the bundled Microsoft app registration client ID
+    /// (`onedrive_client_id` key). Empty (or missing) means no override.
+    pub onedrive_client_id: String,
 }
 
 impl Default for Settings {
@@ -308,6 +315,8 @@ impl Default for Settings {
             voice_engine_path: None,
             voice_document_context: false,
             onedrive_link_mappings: String::new(),
+            onedrive_link_scope: String::new(),
+            onedrive_client_id: String::new(),
         }
     }
 }
@@ -731,6 +740,16 @@ impl SettingsRepository for FileStateStore {
             contents.push_str(&escape_line(&settings.onedrive_link_mappings));
             contents.push('\n');
         }
+        if !settings.onedrive_link_scope.is_empty() {
+            contents.push_str("onedrive_link_scope=");
+            contents.push_str(&escape_line(&settings.onedrive_link_scope));
+            contents.push('\n');
+        }
+        if !settings.onedrive_client_id.is_empty() {
+            contents.push_str("onedrive_client_id=");
+            contents.push_str(&escape_line(&settings.onedrive_client_id));
+            contents.push('\n');
+        }
         if let Some(folder) = &settings.default_folder {
             contents.push_str("default_folder=");
             contents.push_str(&escape_line(&folder.to_string_lossy()));
@@ -809,6 +828,10 @@ fn settings_from_read(read: io::Result<String>) -> Settings {
                     settings.voice_document_context = value == "true";
                 } else if let Some(value) = line.strip_prefix("onedrive_link_mappings=") {
                     settings.onedrive_link_mappings = unescape_line(value);
+                } else if let Some(value) = line.strip_prefix("onedrive_link_scope=") {
+                    settings.onedrive_link_scope = unescape_line(value);
+                } else if let Some(value) = line.strip_prefix("onedrive_client_id=") {
+                    settings.onedrive_client_id = unescape_line(value);
                 }
             }
             if settings.voice_composition {
@@ -1185,6 +1208,8 @@ mod tests {
             voice_engine_path: None,
             voice_document_context: false,
             onedrive_link_mappings: r#"[{"local":"C:\\a","url":"https://x/a"}]"#.to_owned(),
+            onedrive_link_scope: "anonymous".to_owned(),
+            onedrive_client_id: "00000000-0000-0000-0000-000000000000".to_owned(),
         };
         SettingsRepository::store(&store, &settings).unwrap();
         assert_eq!(
@@ -1409,6 +1434,8 @@ mod tests {
                     voice_engine_path: None,
                     voice_document_context: false,
                     onedrive_link_mappings: String::new(),
+                    onedrive_link_scope: String::new(),
+                    onedrive_client_id: String::new(),
                 })
                 .unwrap();
         }
