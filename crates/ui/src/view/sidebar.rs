@@ -1,4 +1,5 @@
 use super::*;
+use gpui::AppContext;
 use gpui_component::Icon;
 use hane_session::PinKind;
 
@@ -2442,7 +2443,9 @@ impl EditorView {
             return;
         }
         let plan = plan_sidebar_move(&item.path, item.kind, &destination, |path| {
-            folder.entry_for_path(path).is_some() || folder.children_at(path).is_some()
+            folder.entry_for_path(path).is_some()
+                || folder.children_at(path).is_some()
+                || path.symlink_metadata().is_ok()
         });
         let target = match plan {
             SidebarMovePlan::NoOp => return,
