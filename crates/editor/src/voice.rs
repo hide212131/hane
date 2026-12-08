@@ -826,13 +826,24 @@ impl Editor {
 
     fn voice_hold(&mut self, held: Held, size: usize) -> Result<VoiceApply, VoiceError> {
         let voice = self.voice.as_mut().ok_or(VoiceError::NoSession)?;
+        // The candidate the held item belongs to, when it has one.
+        let held_seq = match &held {
+            Held::Event(envelope) => match &envelope.event {
+                VoiceEvent::SegmentRaw { seq, .. } | VoiceEvent::SegmentPolished { seq, .. } => {
+                    Some(*seq)
+                }
+                _ => None,
+            },
+            Held::Commit(seq) | Held::Discard(seq) => Some(*seq),
+            Held::CommitAll | Held::DiscardAll => None,
+        };
         voice.held_bytes += size;
         voice.held.push_back(held);
         if voice.held.len() > MAX_HELD_ITEMS || voice.held_bytes > MAX_HELD_BYTES {
             if let Some(session_id) = self.voice.as_ref().map(|voice| voice.session_id.clone()) {
                 self.voice_record(
                     &session_id,
-                    None,
+                    held_seq,
                     VoiceRecordKind::CommitRejected(VoiceReason::HeldLimit),
                 );
             }
@@ -1960,6 +1971,26 @@ mod tests {
         }));
         assert!(records.iter().any(|r| {
             r.kind == VoiceRecordKind::CandidatesDiscarded(VoiceReason::HeldLimit)
+        }));
+    }
+
+    #[test]
+    fn the_held_limit_rejection_keeps_the_candidate_seq() {
+        let mut editor = editor_with("b", 1);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.raw(&mut editor, 1, "あ");
+        editor.replace_and_mark_text(Some(0..1), "か", None).unwrap();
+        let _ = editor.voice_take_records();
+        for _ in 0..=MAX_HELD_ITEMS {
+            let _ = editor.voice_commit(1);
+        }
+        let records = editor.voice_take_records();
+        assert!(records.iter().any(|r| {
+            r.seq == Some(1) && r.kind == VoiceRecordKind::CommitRejected(VoiceReason::HeldLimit)
+        }));
+        assert!(records.iter().any(|r| {
+            r.seq == Some(1) && r.kind == VoiceRecordKind::CandidatesDiscarded(VoiceReason::HeldLimit)
         }));
     }
 

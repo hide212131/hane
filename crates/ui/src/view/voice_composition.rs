@@ -316,6 +316,10 @@ impl EditorView {
             self.voice.focus = None;
         }
         self.voice.focus_rev = Some(revision);
+        // The end of an IME composition applies what was held and records it
+        // inside the editor, outside the voice operations that collect. The
+        // records are taken (not copied), so nothing is counted twice.
+        self.voice_collect_records(self.voice.owner.map(|(id, _)| id));
     }
 
     pub(super) fn voice_sync_active(&mut self) {
