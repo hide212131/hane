@@ -28,6 +28,14 @@ use std::time::{Duration, Instant};
 /// ahead of Hane and the recording is failed instead of buffered without bound.
 pub const INBOUND_CAPACITY: usize = 64;
 
+/// The longest the engine takes from `capture.stop` to `session.end`: about
+/// 32.3 seconds (the drain deadline plus the final recognition). The `drain`
+/// wait below must stay above it. The wait starts at `capture.stop`, after the
+/// engine already answered `capture.begin` with `session.start` (immediately,
+/// even when the engine is cold), and the `begin` watch (10 seconds) covers
+/// only that first event; the two limits do not add up.
+pub const ENGINE_MAX_STOP_TO_END: Duration = Duration::from_millis(32_300);
+
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
     /// From starting the engine to its verified `hello`.
@@ -491,6 +499,14 @@ mod tests {
 
     const CHILD_PID: u32 = 4242;
     const SESSION: &str = "a162d4cb5747474d9cf7fcaf1833dabb";
+
+    #[test]
+    fn the_stop_wait_covers_the_engines_longest_drain() {
+        let timeouts = Timeouts::default();
+        assert!(timeouts.drain > ENGINE_MAX_STOP_TO_END);
+        assert_eq!(timeouts.drain, Duration::from_secs(35));
+        assert_eq!(timeouts.begin, Duration::from_secs(10));
+    }
 
     struct Conn {
         inner: MemoryConnection,

@@ -66,6 +66,177 @@ pub enum VoiceEvent {
     SessionEnd { status: EndStatus, last_seq: u64 },
 }
 
+/// Why a recording or a segment failed, as far as Hane tells the causes apart.
+/// Codes Hane does not know fall to `Other`, so a code added by the engine
+/// later still gets a readable message.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FailureReason {
+    Overloaded,
+    Timeout,
+    RecognitionFailed,
+    Microphone,
+    EngineFailed,
+    Other,
+}
+
+impl FailureReason {
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "overloaded" => Self::Overloaded,
+            "timeout" => Self::Timeout,
+            "recognition_failed" => Self::RecognitionFailed,
+            "engine_failed" => Self::EngineFailed,
+            _ if code.starts_with("microphone_") => Self::Microphone,
+            _ => Self::Other,
+        }
+    }
+
+    /// The message shown in the voice strip.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Overloaded => "負荷が高く、認識を打ち切りました",
+            Self::Timeout => "停止後の回収期限を過ぎました",
+            Self::RecognitionFailed => "認識に失敗しました",
+            Self::Microphone => "マイクの入力に失敗しました",
+            Self::EngineFailed => "音声エンジンで問題が起きました",
+            Self::Other => "処理に失敗しました",
+        }
+    }
+
+    /// The fixed name used in records. Never the engine's own text.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overloaded => "overloaded",
+            Self::Timeout => "timeout",
+            Self::RecognitionFailed => "recognition_failed",
+            Self::Microphone => "microphone",
+            Self::EngineFailed => "engine_failed",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Why a commit did not happen (yet) or a candidate went away.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum VoiceReason {
+    /// An IME composition was active; the operation waits for it.
+    ImeHeld,
+    /// The document the session belonged to was replaced.
+    GenerationChanged,
+    /// More was waiting for the IME than Hane keeps.
+    HeldLimit,
+    UnknownSegment,
+    /// The user discarded it.
+    UserDiscard,
+    /// The recording was cancelled.
+    Cancelled,
+    /// The session ended in failure with nothing to keep.
+    SessionFailed,
+    ContractViolation,
+    PositionLost,
+}
+
+impl VoiceReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ImeHeld => "ime_held",
+            Self::GenerationChanged => "generation_changed",
+            Self::HeldLimit => "held_limit",
+            Self::UnknownSegment => "unknown_segment",
+            Self::UserDiscard => "user_discard",
+            Self::Cancelled => "cancelled",
+            Self::SessionFailed => "session_failed",
+            Self::ContractViolation => "contract_violation",
+            Self::PositionLost => "position_lost",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum VoiceRecordKind {
+    CandidateShown,
+    CommitApplied,
+    CommitRejected(VoiceReason),
+    CandidatesDiscarded(VoiceReason),
+    SessionFailed(FailureReason),
+}
+
+impl VoiceRecordKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CandidateShown => "candidate_shown",
+            Self::CommitApplied => "commit_applied",
+            Self::CommitRejected(_) => "commit_rejected",
+            Self::CandidatesDiscarded(_) => "candidates_discarded",
+            Self::SessionFailed(_) => "session_failed",
+        }
+    }
+
+    pub fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::CommitRejected(reason) | Self::CandidatesDiscarded(reason) => {
+                Some(reason.label())
+            }
+            Self::SessionFailed(reason) => Some(reason.label()),
+            _ => None,
+        }
+    }
+}
+
+/// One diagnostic record. It carries the session and segment numbers and a
+/// reason, never recognized text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VoiceRecord {
+    pub session_id: String,
+    pub seq: Option<u64>,
+    pub kind: VoiceRecordKind,
+}
+
+impl VoiceRecord {
+    /// One line for the diagnostic output.
+    pub fn line(&self) -> String {
+        let seq = self.seq.map_or_else(String::new, |seq| format!(" seq={seq}"));
+        let detail = self
+            .kind
+            .detail()
+            .map_or_else(String::new, |detail| format!(" reason={detail}"));
+        format!(
+            "hane_voice {} session={}{seq}{detail}",
+            self.kind.name(),
+            self.session_id
+        )
+    }
+}
+
+/// Counts of records, kept across sessions so the tendency of failures shows.
+#[derive(Clone, Debug, Default)]
+pub struct VoiceStats {
+    counts: std::collections::BTreeMap<String, u64>,
+}
+
+impl VoiceStats {
+    pub fn add(&mut self, record: &VoiceRecord) {
+        let key = match record.kind.detail() {
+            Some(detail) => format!("{}:{detail}", record.kind.name()),
+            None => record.kind.name().to_owned(),
+        };
+        *self.counts.entry(key).or_default() += 1;
+    }
+
+    /// How often `name` (e.g. `commit_rejected:ime_held`, `candidate_shown`)
+    /// was recorded.
+    pub fn count(&self, name: &str) -> u64 {
+        self.counts.get(name).copied().unwrap_or(0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.counts.iter().map(|(name, count)| (name.as_str(), *count))
+    }
+}
+
+/// How many records an editor keeps until the view takes them.
+const MAX_RECORDS: usize = 1_024;
+
 /// One event as it arrives: the session it belongs to, its number on the
 /// wire, and the payload.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -139,6 +310,14 @@ impl VoiceSegment {
         }
     }
 
+    /// Why the polish failed, in words; unknown codes get the generic one.
+    pub fn polish_failure_message(&self) -> Option<&'static str> {
+        match &self.polish {
+            PolishState::Failed(code) => Some(FailureReason::from_code(code).message()),
+            _ => None,
+        }
+    }
+
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +353,7 @@ pub struct VoiceComposition {
     polished_seen: HashSet<u64>,
     resolved: HashSet<u64>,
     failed_segments: usize,
+    last_failure: Option<FailureReason>,
     marks: Vec<Mark>,
     held: VecDeque<Held>,
     held_bytes: usize,
@@ -255,8 +435,10 @@ enum Accepted {
     Applied,
     Duplicate,
     Ignored(IgnoreReason),
-    /// `session.end` with `cancelled` or `failed`: drop everything unconfirmed.
-    Terminated(Option<String>),
+    /// `session.end` with `cancelled`: drop everything unconfirmed.
+    Cancelled,
+    /// `session.end` with `failed`: what was recognized before stays.
+    Failed(FailureReason),
 }
 
 impl VoiceComposition {
@@ -275,6 +457,7 @@ impl VoiceComposition {
             polished_seen: HashSet::new(),
             resolved: HashSet::new(),
             failed_segments: 0,
+            last_failure: None,
             marks: Vec::new(),
             held: VecDeque::new(),
             held_bytes: 0,
@@ -314,6 +497,11 @@ impl VoiceComposition {
     /// Raw segments the engine reported as failed (no text to show).
     pub fn failed_segments(&self) -> usize {
         self.failed_segments
+    }
+
+    /// The reason of the latest failed raw segment, when there was one.
+    pub fn last_failure(&self) -> Option<FailureReason> {
+        self.last_failure
     }
 
     pub fn held_count(&self) -> usize {
@@ -461,7 +649,10 @@ impl VoiceComposition {
                         });
                     }
                     RawStatus::Silent => {}
-                    RawStatus::Failed { .. } => self.failed_segments += 1,
+                    RawStatus::Failed { code } => {
+                        self.failed_segments += 1;
+                        self.last_failure = Some(FailureReason::from_code(code));
+                    }
                 }
                 self.last_raw_seq = *seq;
                 Ok(Accepted::Applied)
@@ -503,8 +694,10 @@ impl VoiceComposition {
                 self.ended = Some(status.clone());
                 match status {
                     EndStatus::Completed => Ok(Accepted::Applied),
-                    EndStatus::Cancelled => Ok(Accepted::Terminated(None)),
-                    EndStatus::Failed { code } => Ok(Accepted::Terminated(Some(code.clone()))),
+                    EndStatus::Cancelled => Ok(Accepted::Cancelled),
+                    EndStatus::Failed { code } => {
+                        Ok(Accepted::Failed(FailureReason::from_code(code)))
+                    }
                 }
             }
         }
@@ -539,12 +732,61 @@ impl Editor {
 
     /// Drops the session and everything unconfirmed. Confirmed text stays.
     pub fn voice_cancel(&mut self) {
-        self.voice = None;
+        self.voice_cancel_for(VoiceReason::Cancelled);
     }
 
-    fn voice_drop(&mut self, notice: &str) {
-        self.voice = None;
+    /// Like [`Self::voice_cancel`], recording `reason` for every candidate
+    /// that goes away (and, for a commit that can no longer happen, why).
+    pub fn voice_cancel_for(&mut self, reason: VoiceReason) {
+        if let Some(voice) = self.voice.take() {
+            let reject = matches!(
+                reason,
+                VoiceReason::GenerationChanged | VoiceReason::HeldLimit
+            );
+            self.voice_record_dropped(&voice, reason, reject);
+        }
+    }
+
+    fn voice_drop(&mut self, notice: &str, reason: VoiceReason) {
+        if let Some(voice) = self.voice.take() {
+            self.voice_record_dropped(&voice, reason, false);
+        }
         self.voice_notice = Some(notice.to_owned());
+    }
+
+    /// Records that every candidate of `voice` was discarded for `reason`;
+    /// with `reject`, also that its commit was refused for the same reason.
+    fn voice_record_dropped(&mut self, voice: &VoiceComposition, reason: VoiceReason, reject: bool) {
+        for segment in &voice.segments {
+            if reject {
+                self.voice_record(
+                    &voice.session_id,
+                    Some(segment.seq),
+                    VoiceRecordKind::CommitRejected(reason),
+                );
+            }
+            self.voice_record(
+                &voice.session_id,
+                Some(segment.seq),
+                VoiceRecordKind::CandidatesDiscarded(reason),
+            );
+        }
+    }
+
+    fn voice_record(&mut self, session_id: &str, seq: Option<u64>, kind: VoiceRecordKind) {
+        if self.voice_records.len() >= MAX_RECORDS {
+            self.voice_records.remove(0);
+        }
+        self.voice_records.push(VoiceRecord {
+            session_id: session_id.to_owned(),
+            seq,
+            kind,
+        });
+    }
+
+    /// Takes the diagnostic records collected so far.
+    pub fn voice_take_records(&mut self) -> Vec<VoiceRecord> {
+        std::mem::take(&mut self.voice_records)
     }
 
     /// Brings every segment offset up to the current revision. A history that
@@ -562,7 +804,10 @@ impl Editor {
                 voice.follow(&deltas);
                 voice.rev = revision;
             }
-            Err(_) => self.voice_drop("位置を追えなくなったため、音声の未確定分を破棄しました"),
+            Err(_) => self.voice_drop(
+                "位置を追えなくなったため、音声の未確定分を破棄しました",
+                VoiceReason::PositionLost,
+            ),
         }
     }
 
@@ -581,10 +826,31 @@ impl Editor {
 
     fn voice_hold(&mut self, held: Held, size: usize) -> Result<VoiceApply, VoiceError> {
         let voice = self.voice.as_mut().ok_or(VoiceError::NoSession)?;
+        // The candidate the held item belongs to, when it has one.
+        let held_seq = match &held {
+            Held::Event(envelope) => match &envelope.event {
+                VoiceEvent::SegmentRaw { seq, .. } | VoiceEvent::SegmentPolished { seq, .. } => {
+                    Some(*seq)
+                }
+                _ => None,
+            },
+            Held::Commit(seq) | Held::Discard(seq) => Some(*seq),
+            Held::CommitAll | Held::DiscardAll => None,
+        };
         voice.held_bytes += size;
         voice.held.push_back(held);
         if voice.held.len() > MAX_HELD_ITEMS || voice.held_bytes > MAX_HELD_BYTES {
-            self.voice_drop("受信待ちが上限を超えたため、音声の未確定分を破棄しました");
+            if let Some(session_id) = self.voice.as_ref().map(|voice| voice.session_id.clone()) {
+                self.voice_record(
+                    &session_id,
+                    held_seq,
+                    VoiceRecordKind::CommitRejected(VoiceReason::HeldLimit),
+                );
+            }
+            self.voice_drop(
+                "受信待ちが上限を超えたため、音声の未確定分を破棄しました",
+                VoiceReason::HeldLimit,
+            );
             return Err(VoiceError::Contract("held queue overflow"));
         }
         Ok(VoiceApply::Held)
@@ -601,6 +867,17 @@ impl Editor {
                 .ok()?;
             text.chars().next_back()
         });
+        let shown = match (&accepted, &envelope.event) {
+            (
+                Ok(Accepted::Applied),
+                VoiceEvent::SegmentRaw {
+                    seq,
+                    status: RawStatus::Ok { .. },
+                },
+            ) => Some(*seq),
+            _ => None,
+        };
+        let keeps = !voice.segments.is_empty();
         match accepted {
             Ok(Accepted::Applied) => {
                 let finished = voice.ended == Some(EndStatus::Completed)
@@ -608,21 +885,44 @@ impl Editor {
                 if finished {
                     self.voice = None;
                 }
+                if let Some(seq) = shown {
+                    self.voice_record(&envelope.session_id, Some(seq), VoiceRecordKind::CandidateShown);
+                }
                 Ok(VoiceApply::Applied)
             }
             Ok(Accepted::Duplicate) => Ok(VoiceApply::Duplicate),
             Ok(Accepted::Ignored(reason)) => Ok(VoiceApply::Ignored(reason)),
-            Ok(Accepted::Terminated(code)) => {
-                match code {
-                    Some(code) => self.voice_drop(&format!(
-                        "音声入力が失敗したため、未確定分を破棄しました（{code}）"
-                    )),
-                    None => self.voice = None,
+            Ok(Accepted::Cancelled) => {
+                self.voice_cancel_for(VoiceReason::Cancelled);
+                Ok(VoiceApply::Applied)
+            }
+            Ok(Accepted::Failed(reason)) => {
+                self.voice_record(
+                    &envelope.session_id,
+                    None,
+                    VoiceRecordKind::SessionFailed(reason),
+                );
+                if keeps {
+                    // What was recognized before the failure stays a
+                    // candidate: the user confirms or discards it. Nothing
+                    // is confirmed here.
+                    self.voice_notice = Some(format!(
+                        "音声入力が途中で失敗しました（{}）。認識済みの候補は確定または破棄できます",
+                        reason.message()
+                    ));
+                } else {
+                    self.voice_drop(
+                        &format!("音声入力が失敗しました（{}）", reason.message()),
+                        VoiceReason::SessionFailed,
+                    );
                 }
                 Ok(VoiceApply::Applied)
             }
             Err(message) => {
-                self.voice_drop("音声入力の契約違反のため、未確定分を破棄しました");
+                self.voice_drop(
+                    "音声入力の契約違反のため、未確定分を破棄しました",
+                    VoiceReason::ContractViolation,
+                );
                 Err(VoiceError::Contract(message))
             }
         }
@@ -660,9 +960,21 @@ impl Editor {
         self.voice_sync();
         let voice = self.voice.as_ref().ok_or(VoiceError::NoSession)?;
         if !voice.segments.iter().any(|segment| segment.seq == seq) {
+            let session_id = voice.session_id.clone();
+            self.voice_record(
+                &session_id,
+                Some(seq),
+                VoiceRecordKind::CommitRejected(VoiceReason::UnknownSegment),
+            );
             return Err(VoiceError::UnknownSegment(seq));
         }
         if self.ime.is_some() {
+            let session_id = voice.session_id.clone();
+            self.voice_record(
+                &session_id,
+                Some(seq),
+                VoiceRecordKind::CommitRejected(VoiceReason::ImeHeld),
+            );
             self.voice_hold(Held::Commit(seq), 0)?;
             return Ok(());
         }
@@ -690,6 +1002,20 @@ impl Editor {
             return Err(VoiceError::NoSession);
         }
         if self.ime.is_some() {
+            let pending: Vec<(String, u64)> = self.voice.as_ref().map_or_else(Vec::new, |voice| {
+                voice
+                    .segments
+                    .iter()
+                    .map(|segment| (voice.session_id.clone(), segment.seq))
+                    .collect()
+            });
+            for (session_id, seq) in pending {
+                self.voice_record(
+                    &session_id,
+                    Some(seq),
+                    VoiceRecordKind::CommitRejected(VoiceReason::ImeHeld),
+                );
+            }
             self.voice_hold(Held::CommitAll, 0)?;
             return Ok(());
         }
@@ -724,7 +1050,15 @@ impl Editor {
 
     fn voice_discard_all_now(&mut self) -> Result<(), VoiceError> {
         if let Some(voice) = self.voice.as_mut() {
-            voice.segments.clear();
+            let session_id = voice.session_id.clone();
+            let seqs: Vec<u64> = voice.segments.drain(..).map(|segment| segment.seq).collect();
+            for seq in seqs {
+                self.voice_record(
+                    &session_id,
+                    Some(seq),
+                    VoiceRecordKind::CandidatesDiscarded(VoiceReason::UserDiscard),
+                );
+            }
             self.voice_release_if_finished();
         }
         Ok(())
@@ -740,6 +1074,12 @@ impl Editor {
             .ok_or(VoiceError::UnknownSegment(seq))?;
         voice.segments.remove(index);
         voice.resolved.insert(seq);
+        let session_id = voice.session_id.clone();
+        self.voice_record(
+            &session_id,
+            Some(seq),
+            VoiceRecordKind::CandidatesDiscarded(VoiceReason::UserDiscard),
+        );
         self.voice_release_if_finished();
         Ok(())
     }
@@ -813,6 +1153,9 @@ impl Editor {
                 voice.marks.remove(0);
             }
             voice.resolved.insert(seq);
+        }
+        if let Some(session_id) = self.voice.as_ref().map(|voice| voice.session_id.clone()) {
+            self.voice_record(&session_id, Some(seq), VoiceRecordKind::CommitApplied);
         }
         self.voice_release_if_finished();
         Ok(map)
@@ -1484,5 +1827,184 @@ mod tests {
         } else {
             assert!(editor.voice_notice().is_some());
         }
+    }
+
+    fn fail_end(feed: &mut Feed, editor: &mut Editor, code: &str, last_seq: u64) {
+        feed.send(
+            editor,
+            VoiceEvent::SessionEnd {
+                status: EndStatus::Failed { code: code.into() },
+                last_seq,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_failed_end_keeps_the_candidates_for_enter_and_esc() {
+        let mut editor = editor_with("", 0);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.raw(&mut editor, 1, "あ");
+        feed.raw(&mut editor, 2, "い");
+        fail_end(&mut feed, &mut editor, "overloaded", 2);
+        // Nothing is confirmed by itself.
+        assert_eq!(text(&editor), "");
+        assert_eq!(pending(&mut editor).len(), 2);
+        assert!(editor.voice_notice().unwrap().contains("負荷が高く"));
+        editor.voice_commit(1).unwrap();
+        editor.voice_discard(2).unwrap();
+        assert_eq!(text(&editor), "あ");
+        assert!(editor.voice().is_none());
+    }
+
+    #[test]
+    fn a_failed_end_without_candidates_leaves_none() {
+        let mut editor = editor_with("", 0);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        fail_end(&mut feed, &mut editor, "timeout", 0);
+        assert!(editor.voice().is_none());
+        assert!(editor.voice_notice().unwrap().contains("回収期限"));
+        // Silent only: also nothing to keep.
+        let mut editor = editor_with("", 0);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.send(
+            &mut editor,
+            VoiceEvent::SegmentRaw {
+                seq: 1,
+                status: RawStatus::Silent,
+            },
+        )
+        .unwrap();
+        fail_end(&mut feed, &mut editor, "recognition_failed", 1);
+        assert!(editor.voice().is_none());
+        assert!(editor.voice_notice().unwrap().contains("認識に失敗"));
+    }
+
+    #[test]
+    fn silent_is_not_a_failure_and_unknown_codes_fall_to_the_generic_message() {
+        let mut editor = editor_with("", 0);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.send(
+            &mut editor,
+            VoiceEvent::SegmentRaw {
+                seq: 1,
+                status: RawStatus::Silent,
+            },
+        )
+        .unwrap();
+        assert_eq!(editor.voice().unwrap().failed_segments(), 0);
+        feed.send(
+            &mut editor,
+            VoiceEvent::SegmentRaw {
+                seq: 2,
+                status: RawStatus::Failed {
+                    code: "brand_new_code".into(),
+                },
+            },
+        )
+        .unwrap();
+        let voice = editor.voice().unwrap();
+        assert_eq!(voice.failed_segments(), 1);
+        assert_eq!(voice.last_failure().unwrap().message(), "処理に失敗しました");
+        assert_eq!(FailureReason::from_code("overloaded"), FailureReason::Overloaded);
+        assert_eq!(FailureReason::from_code("microphone_lost"), FailureReason::Microphone);
+        assert_eq!(FailureReason::from_code("engine_failed"), FailureReason::EngineFailed);
+    }
+
+    #[test]
+    fn records_carry_session_and_seq_but_no_text() {
+        let mut editor = editor_with("", 0);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.raw(&mut editor, 1, "ひみつ");
+        feed.raw(&mut editor, 2, "いい");
+        editor.voice_commit(1).unwrap();
+        editor.voice_discard(2).unwrap();
+        let records = editor.voice_take_records();
+        let kinds: Vec<_> = records.iter().map(|r| (r.seq, r.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (Some(1), VoiceRecordKind::CandidateShown),
+                (Some(2), VoiceRecordKind::CandidateShown),
+                (Some(1), VoiceRecordKind::CommitApplied),
+                (
+                    Some(2),
+                    VoiceRecordKind::CandidatesDiscarded(VoiceReason::UserDiscard)
+                ),
+            ]
+        );
+        for record in &records {
+            assert_eq!(record.session_id, SESSION);
+            let line = record.line();
+            assert!(line.contains(SESSION));
+            assert!(!line.contains("ひみつ") && !line.contains("いい"));
+        }
+        let mut stats = VoiceStats::default();
+        records.iter().for_each(|record| stats.add(record));
+        assert_eq!(stats.count("candidate_shown"), 2);
+        assert_eq!(stats.count("candidates_discarded:user_discard"), 1);
+    }
+
+    #[test]
+    fn an_ime_hold_and_the_held_limit_are_recorded_with_their_own_reasons() {
+        let mut editor = editor_with("b", 1);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.raw(&mut editor, 1, "あ");
+        editor.replace_and_mark_text(Some(0..1), "か", None).unwrap();
+        editor.voice_commit(1).unwrap();
+        let records = editor.voice_take_records();
+        assert!(records.iter().any(|r| {
+            r.seq == Some(1) && r.kind == VoiceRecordKind::CommitRejected(VoiceReason::ImeHeld)
+        }));
+        for _ in 0..=MAX_HELD_ITEMS {
+            let _ = editor.voice_commit_all();
+        }
+        let records = editor.voice_take_records();
+        assert!(records.iter().any(|r| {
+            r.kind == VoiceRecordKind::CommitRejected(VoiceReason::HeldLimit)
+        }));
+        assert!(records.iter().any(|r| {
+            r.kind == VoiceRecordKind::CandidatesDiscarded(VoiceReason::HeldLimit)
+        }));
+    }
+
+    #[test]
+    fn the_held_limit_rejection_keeps_the_candidate_seq() {
+        let mut editor = editor_with("b", 1);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.raw(&mut editor, 1, "あ");
+        editor.replace_and_mark_text(Some(0..1), "か", None).unwrap();
+        let _ = editor.voice_take_records();
+        for _ in 0..=MAX_HELD_ITEMS {
+            let _ = editor.voice_commit(1);
+        }
+        let records = editor.voice_take_records();
+        assert!(records.iter().any(|r| {
+            r.seq == Some(1) && r.kind == VoiceRecordKind::CommitRejected(VoiceReason::HeldLimit)
+        }));
+        assert!(records.iter().any(|r| {
+            r.seq == Some(1) && r.kind == VoiceRecordKind::CandidatesDiscarded(VoiceReason::HeldLimit)
+        }));
+    }
+
+    #[test]
+    fn a_replaced_document_is_recorded_as_a_generation_change() {
+        let mut editor = editor_with("", 0);
+        let mut feed = Feed::new();
+        feed.start(&mut editor);
+        feed.raw(&mut editor, 1, "あ");
+        editor.voice_cancel_for(VoiceReason::GenerationChanged);
+        let records = editor.voice_take_records();
+        assert!(records.iter().any(|r| {
+            r.kind == VoiceRecordKind::CommitRejected(VoiceReason::GenerationChanged)
+        }));
+        assert!(editor.voice().is_none());
     }
 }

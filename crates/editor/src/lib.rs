@@ -43,7 +43,8 @@ pub use ime::{ImeCancelOutcome, ImeState, utf16_range_to_byte};
 pub use movement::ForwardStop;
 pub use selection::Selection;
 pub use voice::{
-    EndStatus, IgnoreReason, MAX_HELD_BYTES, MAX_HELD_ITEMS, MAX_SEGMENT_BYTES, MAX_SEGMENTS,
+    EndStatus, FailureReason, IgnoreReason, VoiceReason, VoiceRecord, VoiceRecordKind, VoiceStats,
+    MAX_HELD_BYTES, MAX_HELD_ITEMS, MAX_SEGMENT_BYTES, MAX_SEGMENTS,
     OffsetMap, PolishMode, PolishResult, PolishState, RawStatus, VoiceApply,
     VoiceComposition, VoiceEnvelope, VoiceError, VoiceEvent, VoiceSegment,
 };
@@ -145,6 +146,8 @@ pub struct Editor {
     /// Unconfirmed voice segments; never part of the document (see `voice`).
     pub(crate) voice: Option<VoiceComposition>,
     pub(crate) voice_notice: Option<String>,
+    /// Diagnostic records of voice sessions, until the view takes them.
+    pub(crate) voice_records: Vec<voice::VoiceRecord>,
 }
 
 /// The document and history a rewrite is prepared from; see
@@ -209,6 +212,7 @@ impl Editor {
             deferred_rewrites: Vec::new(),
             voice: None,
             voice_notice: None,
+            voice_records: Vec::new(),
         }
     }
 
