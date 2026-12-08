@@ -21,7 +21,7 @@ exclude = ["vendor/accesskit_windows", "vendor/gpui", "vendor/gpui-pre-macos", "
 
 [workspace.package]
 # Source of truth for release version; Cargo.lock must stay in sync.
-version = "0.56.6"
+version = "0.56.7"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.98.1"
