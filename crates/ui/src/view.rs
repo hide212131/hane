@@ -2921,6 +2921,16 @@ impl EditorView {
         explicit_directory: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        // The note's target directory and title sync would be captured before
+        // `follow_inline_rename_paths` rewrites the moved paths.
+        if self.sidebar_move_pending {
+            self.status = Some(
+                "ファイルを移動中のため、ノートを作成できません。完了後にやり直してください"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         if !self.cancel_inline_rename(cx) {
             return;
         }
@@ -3531,7 +3541,12 @@ impl EditorView {
             }
             self.open_external_folder(path.to_path_buf(), cx);
         } else {
-            self.external_file_open_after_folder_scan = Some(path.to_path_buf());
+            // A request refused while a sidebar move is applied must not be
+            // replayed when the folder scan completes. An Activate, which the
+            // move allows, records itself in `open_with_policy`.
+            if !self.sidebar_move_pending {
+                self.external_file_open_after_folder_scan = Some(path.to_path_buf());
+            }
             self.open_path(path, cx);
         }
     }
@@ -3619,8 +3634,20 @@ impl EditorView {
         // Whichever path was asked for most recently is what the user wants
         // to see; a load that lands after a newer request must not steal
         // focus back to what it was asked for.
+        let decision = self.sessions.open_decision(path, policy);
+        // A load refused because a sidebar move is being applied must not
+        // replace the request an earlier read is still completing for; only
+        // requests that are accepted (or refused for other reasons) are
+        // recorded. An Activate of an existing session stays allowed.
+        if matches!(decision, OpenDecision::Load { .. }) && self.sidebar_move_pending {
+            self.status = Some(
+                "ファイルを移動中のため、開けません。完了後にやり直してください".to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         self.latest_open_target = Some(path.to_path_buf());
-        match self.sessions.open_decision(path, policy) {
+        match decision {
             OpenDecision::Reject(_) => {
                 self.status = Some("Save current changes before opening another file".to_owned());
                 cx.notify();
@@ -3645,18 +3672,8 @@ impl EditorView {
                     cx.notify();
                     return;
                 }
-                // A load reserved while a sidebar move is being applied would
-                // be followed to the move target (or dropped) by
-                // `follow_inline_rename_paths`, leaving `finish_open` without
-                // its reservation.
-                if self.sidebar_move_pending {
-                    self.status = Some(
-                        "ファイルを移動中のため、開けません。完了後にやり直してください"
-                            .to_owned(),
-                    );
-                    cx.notify();
-                    return;
-                }
+                // (A load while a sidebar move is being applied was already
+                // refused above, before `latest_open_target` was touched.)
                 self.external_file_open_after_folder_scan = Some(path.to_path_buf());
                 if !self.loading_paths.insert(path.to_path_buf()) {
                     // Already loading this path: the in-flight read will
@@ -24889,6 +24906,157 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(source.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_move_stops_when_a_write_targets_the_destination_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = draft_test_root("sidebar-move-write-conflict");
+        let source = root.join("A.md");
+        let dest_dir = root.join("Dest");
+        let target = dest_dir.join("A.md");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(&source, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        // An unnamed note whose Save As to the not-yet-created destination
+        // path is running or queued.
+        view.update(cx, |view, cx| {
+            let id = view.sessions.active_id();
+            view.save_session(id, SaveIntent::CreateNew(target.clone()), cx);
+            assert!(
+                view.sessions
+                    .sessions()
+                    .any(|session| session.writes_under_folder(&target))
+            );
+            let item = sidebar::SidebarDragItem::file_for_test(source.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+            assert!(!view.sidebar_move_pending);
+            assert_eq!(
+                view.status.as_deref(),
+                Some("Move deferred while another operation is in progress")
+            );
+        });
+        assert!(source.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_sidebar_move_keeps_the_earlier_open_request_when_refusing_a_load(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = draft_test_root("sidebar-move-pending-latest-target");
+        let first = root.join("A.md");
+        let second = root.join("B.md");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&first, "a").unwrap();
+        std::fs::write(&second, "b").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.open_path(&first, cx);
+            assert_eq!(view.latest_open_target.as_deref(), Some(first.as_path()));
+            view.sidebar_move_pending = true;
+            view.open_path(&second, cx);
+            assert_eq!(view.latest_open_target.as_deref(), Some(first.as_path()));
+            assert!(!view.loading_paths.contains(&second));
+            assert_eq!(
+                view.status.as_deref(),
+                Some("ファイルを移動中のため、開けません。完了後にやり直してください")
+            );
+            view.sidebar_move_pending = false;
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.active_session().path(), Some(first.as_path()));
+        });
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_sidebar_move_does_not_replay_a_refused_external_file_after_a_scan(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = draft_test_root("sidebar-move-pending-external-file");
+        let note = root.join("A.md");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&note, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.sidebar_move_pending = true;
+            view.open_external_path(&note, cx);
+            assert_eq!(view.external_file_open_after_folder_scan, None);
+            view.sidebar_move_pending = false;
+            view.open_external_path(&note, cx);
+            assert_eq!(
+                view.external_file_open_after_folder_scan.as_deref(),
+                Some(note.as_path())
+            );
+        });
+        cx.run_until_parked();
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_sidebar_move_blocks_trashing_a_folder(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-move-pending-trash-folder");
+        let folder = root.join("Dest");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.sidebar_move_pending = true;
+            view.sidebar_context_trash_folder(folder.clone(), cx);
+            assert!(view.folder_trash_in_flight.is_none());
+            assert_eq!(
+                view.status.as_deref(),
+                Some("ファイルを移動中のため、ゴミ箱へ移動できません。完了後にやり直してください")
+            );
+        });
+        assert!(folder.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_sidebar_move_blocks_a_new_note_and_defers_title_sync(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = draft_test_root("sidebar-move-pending-new-note");
+        std::fs::create_dir_all(&root).unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.sidebar_move_pending = true;
+            let sessions_before = view.sessions.sessions().count();
+            view.new_work_folder_note_in(Some(root.clone()), cx);
+            assert_eq!(view.sessions.sessions().count(), sessions_before);
+            assert!(view.work_folder_drafts.is_empty());
+            assert_eq!(
+                view.status.as_deref(),
+                Some("ファイルを移動中のため、ノートを作成できません。完了後にやり直してください")
+            );
+
+            let id = view.sessions.active_id();
+            let (generation, revision) = {
+                let session = view.sessions.active();
+                (session.generation(), session.revision())
+            };
+            view.run_title_sync_for_test(id, generation, revision, cx);
+            assert!(view.title_sync_deferred.contains(&id));
+            assert!(!view.title_sync_in_flight.contains(&id));
+
+            view.sidebar_move_pending = false;
+            view.new_work_folder_note_in(Some(root.clone()), cx);
+            assert_eq!(view.work_folder_drafts.len(), 1);
+        });
 
         std::fs::remove_dir_all(root).unwrap();
     }

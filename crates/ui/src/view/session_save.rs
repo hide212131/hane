@@ -284,10 +284,13 @@ impl EditorView {
         revision: Revision,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .inline_rename
-            .as_ref()
-            .is_some_and(|rename| rename.pending)
+        // A sidebar move waits for the same reason; the retry after it lands
+        // re-evaluates against the followed path.
+        if self.sidebar_move_pending
+            || self
+                .inline_rename
+                .as_ref()
+                .is_some_and(|rename| rename.pending)
         {
             self.title_sync_deferred.insert(id);
             return;

@@ -1306,6 +1306,16 @@ impl EditorView {
     /// The Work Folder root is never a target.
     pub(super) fn sidebar_context_trash_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.sidebar_context_menu = None;
+        // The move's destination folder could be trashed under it, and a
+        // folder in the move's way would be followed to a stale path.
+        if self.sidebar_move_pending {
+            self.status = Some(
+                "ファイルを移動中のため、ゴミ箱へ移動できません。完了後にやり直してください"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         if !self.cancel_inline_rename(cx) {
             return;
         }
@@ -2483,6 +2493,12 @@ impl EditorView {
             InlineRenameKind::Folder => rebase_ui_path(path, &from, &from).is_some(),
         }) || self.inline_rename_has_background_conflict(&from, kind)
             || self.folder_trash_blocks(&destination, true)
+            // A running or queued write (a Save As to a not-yet-created file
+            // included) to the destination path would land on the moved item.
+            || self
+                .sessions
+                .sessions()
+                .any(|session| session.writes_under_folder(&target))
         {
             self.status = Some("Move deferred while another operation is in progress".to_owned());
             cx.notify();
