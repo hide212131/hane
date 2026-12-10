@@ -2361,6 +2361,16 @@ pub(super) struct SidebarDragItem {
     kind: InlineRenameKind,
 }
 
+#[cfg(test)]
+impl SidebarDragItem {
+    pub(super) fn file_for_test(path: PathBuf) -> Self {
+        Self {
+            path,
+            kind: InlineRenameKind::File,
+        }
+    }
+}
+
 /// The small label that follows the pointer while a row is dragged.
 struct SidebarDragPreview {
     label: String,
@@ -2423,7 +2433,7 @@ impl EditorView {
     }
 
     /// Drop on a folder row (the folder itself) or a file row (its parent).
-    fn drop_sidebar_item(
+    pub(super) fn drop_sidebar_item(
         &mut self,
         item: &SidebarDragItem,
         destination: PathBuf,
@@ -2442,10 +2452,16 @@ impl EditorView {
         if !source_known || folder.children_at(&destination).is_none() {
             return;
         }
+        let sessions = &self.sessions;
         let plan = plan_sidebar_move(&item.path, item.kind, &destination, |path| {
             folder.entry_for_path(path).is_some()
                 || folder.children_at(path).is_some()
                 || path.symlink_metadata().is_ok()
+                || sessions.sessions().any(|session| {
+                    session
+                        .path()
+                        .is_some_and(|used| rebase_ui_path(used, path, path).is_some())
+                })
         });
         let target = match plan {
             SidebarMovePlan::NoOp => return,

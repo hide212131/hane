@@ -312,6 +312,14 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.sidebar_move_pending {
+            self.status = Some(
+                "ファイルを移動中のため、名前を変更できません。完了後にやり直してください"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         if self.inline_rename.is_some()
             || self.work_folder.as_ref().is_none_or(|folder| match kind {
                 InlineRenameKind::File => folder.entry_for_path(&path).is_none(),
