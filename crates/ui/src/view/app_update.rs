@@ -3108,6 +3108,21 @@ mod tests {
         cx.simulate_resize(gpui::size(gpui::px(960.0), gpui::px(1600.0)));
         cx.run_until_parked();
 
+        // The button can sit below the fold of the settings content's
+        // `overflow_y_scroll` viewport, where a click never reaches it. Wheel
+        // over the card (always inside the viewport) to scroll it into view,
+        // clamped at the bottom of the content.
+        let card = cx
+            .debug_bounds("settings-app-update-card")
+            .expect("the update card is rendered");
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: card.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-4000.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+
         let button = cx
             .debug_bounds("settings-app-update-diagnostics")
             .expect("the diagnostics button is rendered when records exist");
