@@ -3105,18 +3105,22 @@ mod tests {
         view.update(cx, |view, _| view.attach_app_update(Some(attached)));
         open_general_settings(&view, cx);
         let calls_before = controller.calls();
-        cx.simulate_resize(gpui::size(gpui::px(960.0), gpui::px(1600.0)));
+        let window_size = gpui::size(gpui::px(960.0), gpui::px(1600.0));
+        cx.simulate_resize(window_size);
         cx.run_until_parked();
 
         // The button can sit below the fold of the settings content's
         // `overflow_y_scroll` viewport, where a click never reaches it. Wheel
-        // over the card (always inside the viewport) to scroll it into view,
+        // over the settings content at the window's center (always inside the
+        // viewport, unlike the off-screen card) to scroll it into view,
         // clamped at the bottom of the content.
-        let card = cx
-            .debug_bounds("settings-app-update-card")
-            .expect("the update card is rendered");
+        assert!(
+            cx.debug_bounds("settings-app-update-card").is_some(),
+            "the update card is rendered"
+        );
+        let viewport_point = gpui::point(window_size.width / 2.0, window_size.height / 2.0);
         cx.simulate_event(gpui::ScrollWheelEvent {
-            position: card.center(),
+            position: viewport_point,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-4000.0))),
             modifiers: gpui::Modifiers::none(),
             touch_phase: gpui::TouchPhase::Moved,
