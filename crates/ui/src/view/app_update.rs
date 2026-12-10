@@ -3111,6 +3111,14 @@ mod tests {
         let button = cx
             .debug_bounds("settings-app-update-diagnostics")
             .expect("the diagnostics button is rendered when records exist");
+        // A button's click handler needs the pointer to hover it; a press
+        // without a preceding move is hit-tested against a stale position.
+        cx.simulate_mouse_move(
+            button.center(),
+            None::<gpui::MouseButton>,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
         cx.simulate_click(button.center(), gpui::Modifiers::none());
         cx.run_until_parked();
 
