@@ -3618,6 +3618,18 @@ impl EditorView {
                     cx.notify();
                     return;
                 }
+                // A load reserved while a sidebar move is being applied would
+                // be followed to the move target (or dropped) by
+                // `follow_inline_rename_paths`, leaving `finish_open` without
+                // its reservation.
+                if self.sidebar_move_pending {
+                    self.status = Some(
+                        "ファイルを移動中のため、開けません。完了後にやり直してください"
+                            .to_owned(),
+                    );
+                    cx.notify();
+                    return;
+                }
                 self.external_file_open_after_folder_scan = Some(path.to_path_buf());
                 if !self.loading_paths.insert(path.to_path_buf()) {
                     // Already loading this path: the in-flight read will
@@ -24684,6 +24696,42 @@ mod tests {
                     .as_ref()
                     .is_some_and(|rename| rename.pending)
             );
+        });
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pending_sidebar_move_blocks_starting_a_load(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-move-pending-open");
+        let note = root.join("A.md");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&note, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.sidebar_move_pending = true;
+            view.open_work_folder_entry(&note, cx);
+            assert!(!view.loading_paths.contains(&note));
+            assert!(view.loading_paths.is_empty());
+            assert_eq!(
+                view.status.as_deref(),
+                Some("ファイルを移動中のため、開けません。完了後にやり直してください")
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_ne!(view.active_session().path(), Some(note.as_path()));
+        });
+
+        view.update(cx, |view, cx| {
+            view.sidebar_move_pending = false;
+            view.open_work_folder_entry(&note, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.active_session().path(), Some(note.as_path()));
+            assert!(view.loading_paths.is_empty());
         });
 
         std::fs::remove_dir_all(root).unwrap();

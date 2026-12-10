@@ -690,7 +690,8 @@ impl EditorView {
                 .flex()
                 .items_center()
                 .text_color(rgb(self.theme.quote_foreground))
-                .child("ピン留め"),
+                .child("ピン留め")
+                .on_drop(cx.listener(consume_sidebar_drop)),
         ];
         for (index, entry) in self.sidebar_pins.entries.iter().enumerate() {
             let absolute = root.join(&entry.relative_path);
@@ -737,6 +738,7 @@ impl EditorView {
                     .items_center()
                     .rounded_sm()
                     .cursor_pointer()
+                    .on_drop(cx.listener(consume_sidebar_drop))
                     .when(is_active || is_selected, |element| {
                         element.bg(rgb(self.theme.sidebar_active_background))
                     })
@@ -789,6 +791,18 @@ impl EditorView {
         }
         rows
     }
+}
+
+/// The pin section is never a drop target. When the pin rows sit inside the
+/// list (a very low region) they are children of the list's root drop area, so
+/// they consume an internal drag themselves instead of letting it reach the
+/// root.
+fn consume_sidebar_drop(
+    _view: &mut EditorView,
+    _item: &super::sidebar::SidebarDragItem,
+    _window: &mut Window,
+    _cx: &mut Context<EditorView>,
+) {
 }
 
 #[cfg(test)]
