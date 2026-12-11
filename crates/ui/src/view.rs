@@ -24957,6 +24957,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sidebar_move_stops_when_the_destination_is_still_loading(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-move-destination-loading");
+        let source = root.join("A.md");
+        let dest_dir = root.join("Dest");
+        let loading = dest_dir.join("A.md");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(&source, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.loading_paths.insert(loading.clone());
+            let item = sidebar::SidebarDragItem::file_for_test(source.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+            assert!(!view.sidebar_move_pending);
+            assert_eq!(
+                view.status.as_deref(),
+                Some("Move deferred while another operation is in progress")
+            );
+        });
+        assert!(source.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
     fn pending_sidebar_move_keeps_the_earlier_open_request_when_refusing_a_load(
         cx: &mut gpui::TestAppContext,
     ) {

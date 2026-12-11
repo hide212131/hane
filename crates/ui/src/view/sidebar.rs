@@ -2506,9 +2506,11 @@ impl EditorView {
         };
         let from = item.path.clone();
         let kind = item.kind;
-        if self.loading_paths.iter().any(|path| match kind {
-            InlineRenameKind::File => path == &from,
-            InlineRenameKind::Folder => rebase_ui_path(path, &from, &from).is_some(),
+        if self.loading_paths.iter().any(|path| {
+            (match kind {
+                InlineRenameKind::File => path == &from,
+                InlineRenameKind::Folder => rebase_ui_path(path, &from, &from).is_some(),
+            }) || rebase_ui_path(path, &target, &target).is_some()
         }) || self.inline_rename_has_background_conflict(&from, kind)
             || self.folder_trash_blocks(&destination, true)
             // A running or queued write (a Save As to a not-yet-created file
