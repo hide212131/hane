@@ -2754,6 +2754,34 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[gpui::test]
+    fn folder_move_is_deferred_while_a_save_as_copy_reserves_a_path_under_the_source(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = temp_root("move-source-save-as-reserved");
+        let (from, dest) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let (view, cx) = open_file_view(cx, &root, "text\n");
+        view.update(cx, |view, cx| {
+            use hane_session::WorkFolderScanner;
+            view.work_folder = Some(hane_session::OsWorkFolderScanner.scan(&root).unwrap());
+            view.image_paste
+                .save_as_reservations
+                .insert(99, from.join("note.md"));
+            let item = super::sidebar::SidebarDragItem::folder_for_test(from.clone());
+            view.drop_sidebar_item(&item, dest.clone(), cx);
+            assert!(!view.sidebar_move_pending);
+            assert_eq!(
+                view.status.as_deref(),
+                Some("Move deferred while another operation is in progress")
+            );
+            view.image_paste.save_as_reservations.clear();
+        });
+        assert!(from.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn status_text_mentions_move(status: Option<&str>) -> bool {
         status.is_some_and(|status| status.contains("移動中"))
     }

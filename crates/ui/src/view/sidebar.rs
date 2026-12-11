@@ -1280,6 +1280,7 @@ impl EditorView {
             cx.notify();
             return;
         }
+        self.file_trash_in_flight.insert(path.clone());
         self.status = Some("ゴミ箱へ移動しています…".to_owned());
         let generation = self.work_folder_generation;
         cx.spawn(async move |view, cx| {
@@ -1289,6 +1290,7 @@ impl EditorView {
                 .spawn(async move { move_path_to_trash(&trash_path) })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                view.file_trash_in_flight.remove(&path);
                 if view.work_folder_generation != generation {
                     return;
                 }
@@ -2397,6 +2399,13 @@ impl SidebarDragItem {
             kind: InlineRenameKind::File,
         }
     }
+
+    pub(super) fn folder_for_test(path: PathBuf) -> Self {
+        Self {
+            path,
+            kind: InlineRenameKind::Folder,
+        }
+    }
 }
 
 /// The small label that follows the pointer while a row is dragged.
@@ -2513,6 +2522,12 @@ impl EditorView {
             }) || rebase_ui_path(path, &target, &target).is_some()
         }) || self.inline_rename_has_background_conflict(&from, kind)
             || self.folder_trash_blocks(&destination, true)
+            // A file Trash move still running on the item (or inside the
+            // moved folder) would be followed to a stale path.
+            || self.file_trash_in_flight.iter().any(|trashing| match kind {
+                InlineRenameKind::File => trashing == &from,
+                InlineRenameKind::Folder => trashing.starts_with(&from),
+            })
             // A running or queued write (a Save As to a not-yet-created file
             // included) to the destination path would land on the moved item.
             || self
@@ -2522,6 +2537,14 @@ impl EditorView {
             // A Save As still copying its images has no write yet, but its
             // destination is already claimed.
             || self.save_as_copy_reserved_under(&target)
+            // Writes and Save As copies already started under a moved folder
+            // would land on a path that no longer exists.
+            || (kind == InlineRenameKind::Folder
+                && (self
+                    .sessions
+                    .sessions()
+                    .any(|session| session.writes_under_folder(&from))
+                    || self.save_as_copy_reserved_under(&from)))
         {
             self.status = Some("Move deferred while another operation is in progress".to_owned());
             cx.notify();

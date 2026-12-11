@@ -4762,6 +4762,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_load_refused_during_a_sidebar_move_keeps_the_search_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "hane-822-move-refused-open-{}-{}",
+            std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("A.md");
+        let second = root.join("B.md");
+        std::fs::write(&first, "needle").unwrap();
+        std::fs::write(&second, "other").unwrap();
+        let key = SearchKey {
+            workspace_epoch: 0,
+            query_epoch: 0,
+        };
+        let mut engine = SearchEngine::new(SearchRequest::new(
+            key,
+            SearchQuery::new("needle", false).unwrap(),
+            SearchCancellationToken::new(),
+        ))
+        .unwrap();
+        let result = match engine.search_file(&OsFileService, &first) {
+            SearchOutcome::File(result) => result,
+            outcome => panic!("expected disk search result, got {outcome:?}"),
+        };
+        let hit = result.hits[0].clone();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            EditorView::from_sessions(
+                SessionSet::with_untitled("", "Untitled"),
+                Arc::new(OsFileService),
+                StateStores::memory(),
+                cx,
+            )
+        });
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.content_search.pending_navigation = Some(PendingSearchNavigation {
+                    id: 1,
+                    key,
+                    target: SearchTarget::File(first.clone()),
+                    version: result.version,
+                    identity: result.identity.clone(),
+                    range: hit.range,
+                    context_range: hit.context_range,
+                    context_source: hit.context_source,
+                });
+                // Not authorized: a further open action would normally cancel it.
+                view.content_search.authorized_navigation_id = None;
+                view.latest_open_target = Some(first.clone());
+                view.sidebar_move_pending = true;
+                view.open_path(&second, cx);
+                assert!(view.content_search.pending_navigation.is_some());
+                assert_eq!(view.latest_open_target.as_deref(), Some(first.as_path()));
+                view.sidebar_move_pending = false;
+            });
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
     fn a_late_open_completion_does_not_override_the_newer_search_result_selection(
         cx: &mut gpui::TestAppContext,
     ) {

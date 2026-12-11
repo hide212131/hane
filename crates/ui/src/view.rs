@@ -1095,6 +1095,9 @@ pub struct EditorView {
     /// write cannot recreate the original path or flip a session back to
     /// Present while the move lands.
     folder_trash_in_flight: Option<PathBuf>,
+    /// Files whose OS Trash move is still running. A sidebar move of such a
+    /// file, or of a folder containing it, waits for the completion notice.
+    file_trash_in_flight: HashSet<PathBuf>,
     /// The last laid-out bounds of the inline rename input. Native text-input
     /// callbacks report window coordinates rather than the element hitbox, so
     /// this lets click-to-caret conversion use the same geometry the input
@@ -3630,15 +3633,15 @@ impl EditorView {
     }
 
     fn open_with_policy(&mut self, path: &Path, policy: OpenPolicy, cx: &mut Context<Self>) {
-        self.preserve_content_search_navigation_for_action();
         // Whichever path was asked for most recently is what the user wants
         // to see; a load that lands after a newer request must not steal
         // focus back to what it was asked for.
         let decision = self.sessions.open_decision(path, policy);
         // A load refused because a sidebar move is being applied must not
-        // replace the request an earlier read is still completing for; only
-        // requests that are accepted (or refused for other reasons) are
-        // recorded. An Activate of an existing session stays allowed.
+        // replace the request an earlier read is still completing for, nor
+        // cancel a preceding content-search navigation; only requests that
+        // are accepted (or refused for other reasons) are recorded. An
+        // Activate of an existing session stays allowed.
         if matches!(decision, OpenDecision::Load { .. }) && self.sidebar_move_pending {
             self.status = Some(
                 "ファイルを移動中のため、開けません。完了後にやり直してください".to_owned(),
@@ -3646,6 +3649,7 @@ impl EditorView {
             cx.notify();
             return;
         }
+        self.preserve_content_search_navigation_for_action();
         self.latest_open_target = Some(path.to_path_buf());
         match decision {
             OpenDecision::Reject(_) => {
@@ -24952,6 +24956,98 @@ mod tests {
             );
         });
         assert!(source.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn folder_move_stops_when_a_write_targets_a_path_under_the_source(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = draft_test_root("sidebar-move-source-write");
+        let source = root.join("Src");
+        let dest_dir = root.join("Dest");
+        let pending = source.join("New.md");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            let id = view.sessions.active_id();
+            view.save_session(id, SaveIntent::CreateNew(pending.clone()), cx);
+            assert!(
+                view.sessions
+                    .sessions()
+                    .any(|session| session.writes_under_folder(&source))
+            );
+            let item = sidebar::SidebarDragItem::folder_for_test(source.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+            assert!(!view.sidebar_move_pending);
+            assert_eq!(
+                view.status.as_deref(),
+                Some("Move deferred while another operation is in progress")
+            );
+        });
+        assert!(source.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_move_waits_for_a_file_trash_to_complete(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-move-file-trash");
+        let folder = root.join("Src");
+        let note = folder.join("A.md");
+        let dest_dir = root.join("Dest");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(&note, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.file_trash_in_flight.insert(note.clone());
+            for item in [
+                sidebar::SidebarDragItem::file_for_test(note.clone()),
+                sidebar::SidebarDragItem::folder_for_test(folder.clone()),
+            ] {
+                view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+                assert!(!view.sidebar_move_pending);
+                assert_eq!(
+                    view.status.as_deref(),
+                    Some("Move deferred while another operation is in progress")
+                );
+            }
+            view.file_trash_in_flight.clear();
+        });
+        assert!(note.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_move_follows_the_pending_external_file_open(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-move-external-open-follow");
+        let folder = root.join("Src");
+        let note = folder.join("A.md");
+        let dest_dir = root.join("Dest");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(&note, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            view.external_file_open_after_folder_scan = Some(note.clone());
+            let item = sidebar::SidebarDragItem::folder_for_test(folder.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+            assert!(view.sidebar_move_pending);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.external_file_open_after_folder_scan.as_deref(),
+                Some(dest_dir.join("Src").join("A.md").as_path())
+            );
+        });
 
         std::fs::remove_dir_all(root).unwrap();
     }

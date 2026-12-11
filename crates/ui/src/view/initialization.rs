@@ -237,6 +237,7 @@ impl EditorView {
             _date_badge_refresh_task: date_badge_refresh_task,
             pending_new_folders: HashSet::new(),
             folder_trash_in_flight: None,
+            file_trash_in_flight: HashSet::new(),
             inline_rename_input_bounds: None,
             sidebar_move_pending: false,
             _quit_subscription: quit_subscription,

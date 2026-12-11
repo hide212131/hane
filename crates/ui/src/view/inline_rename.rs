@@ -690,6 +690,10 @@ impl EditorView {
             .latest_open_target
             .take()
             .map(|path| rebase(&path).unwrap_or(path));
+        self.external_file_open_after_folder_scan = self
+            .external_file_open_after_folder_scan
+            .take()
+            .map(|path| rebase(&path).unwrap_or(path));
         let restore = std::mem::take(&mut self.pending_restore);
         self.pending_restore = restore
             .into_iter()
