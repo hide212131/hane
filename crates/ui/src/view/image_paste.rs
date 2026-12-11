@@ -332,7 +332,7 @@ struct SaveAsCopies {
 /// The rewrite that points the references of renamed images at their new
 /// names. It reads the text alone, so the same plan serves the saved text,
 /// the live document and every state of its edit history.
-fn rename_plan(renamed: Vec<(String, String)>) -> Arc<hane_editor::RewritePlan> {
+pub(super) fn rename_plan(renamed: Vec<(String, String)>) -> Arc<hane_editor::RewritePlan> {
     Arc::new(move |text: &str| {
         clip::generated_references(text)
             .into_iter()
@@ -961,6 +961,26 @@ impl EditorView {
         if path.parent()? == from {
             return None;
         }
+        let names = self.generated_image_names(id)?;
+        Some((
+            SaveAsCopyTicket {
+                job: 0,
+                id,
+                instance,
+                revision: session.revision(),
+                path: path.to_path_buf(),
+                close_after_save,
+                from,
+            },
+            names,
+        ))
+    }
+
+    /// The managed generated images the document of `id` refers to: in the
+    /// body, in every Undo / Redo state and in an open composition's original
+    /// text. `None` when there are none.
+    pub(super) fn generated_image_names(&self, id: SessionId) -> Option<Vec<String>> {
+        let session = self.sessions.get(id)?;
         let text = session.editor().document().full_text();
         // References only Undo or Redo would bring back need their image in
         // the target directory just as much as the ones in the body now.
@@ -989,18 +1009,7 @@ impl EditorView {
         if names.is_empty() {
             return None;
         }
-        Some((
-            SaveAsCopyTicket {
-                job: 0,
-                id,
-                instance,
-                revision: session.revision(),
-                path: path.to_path_buf(),
-                close_after_save,
-                from,
-            },
-            names,
-        ))
+        Some(names)
     }
 
     /// Starts the Save As write. With a `rewrite`, that one write saves the

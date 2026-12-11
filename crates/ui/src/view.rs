@@ -600,6 +600,11 @@ struct InlineRenameAttempt {
     kind: InlineRenameKind,
     tickets: Vec<(SessionId, SaveTicket)>,
     ancestors: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    /// Generated images a move to another directory copied under a different
+    /// name (old, new); an open document's references are pointed at them.
+    renamed_images: Vec<(String, String)>,
+    /// A problem after the move itself landed (rewriting a file on disk).
+    image_warning: Option<String>,
 }
 
 /// One document save attempt's outcome-handling context, bundled so
@@ -25020,6 +25025,96 @@ mod tests {
             view.file_trash_in_flight.clear();
         });
         assert!(note.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_second_trash_of_the_same_path_does_not_start_a_worker(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-trash-duplicate");
+        let note = root.join("A.md");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&note, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            // The first trash of the path is still running.
+            view.file_trash_in_flight.insert(note.clone());
+            view.sidebar_context_trash(note.clone(), cx);
+            assert_eq!(view.status.as_deref(), Some("すでにゴミ箱へ移動中です"));
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            // A started worker would have trashed the file and released the path.
+            assert!(view.file_trash_in_flight.contains(&note));
+        });
+        assert!(note.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_move_to_another_directory_copies_the_generated_images(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = draft_test_root("sidebar-move-images");
+        let (src, dest_dir) = (root.join("Src"), root.join("Dest"));
+        let note = src.join("A.md");
+        let name = "hane-paste-1-0123abcd.png";
+        std::fs::create_dir_all(src.join("images")).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(src.join("images").join(name), b"png-bytes").unwrap();
+        let body = format!("![画像](images/{name})\n");
+        std::fs::write(&note, &body).unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            let item = sidebar::SidebarDragItem::file_for_test(note.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert!(!note.exists());
+        assert_eq!(std::fs::read_to_string(dest_dir.join("A.md")).unwrap(), body);
+        assert_eq!(
+            std::fs::read(dest_dir.join("images").join(name)).unwrap(),
+            b"png-bytes"
+        );
+        assert!(src.join("images").join(name).is_file(), "the source is kept");
+        view.read_with(cx, |view, _| assert!(!view.sidebar_move_pending));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_move_is_not_a_success_when_the_images_cannot_be_copied(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = draft_test_root("sidebar-move-images-fail");
+        let (src, dest_dir) = (root.join("Src"), root.join("Dest"));
+        let note = src.join("A.md");
+        let body = "![画像](images/hane-paste-1-0123abcd.png)\n";
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        // The referenced image does not exist, so the copy fails.
+        std::fs::write(&note, body).unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            let item = sidebar::SidebarDragItem::file_for_test(note.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), body);
+        assert!(!dest_dir.join("A.md").exists());
+        assert!(!dest_dir.join("images").exists());
+        view.read_with(cx, |view, _| {
+            assert!(!view.sidebar_move_pending);
+            assert!(
+                view.status
+                    .as_deref()
+                    .is_some_and(|status| status.starts_with("Move failed:"))
+            );
+        });
 
         std::fs::remove_dir_all(root).unwrap();
     }

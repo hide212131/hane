@@ -1251,7 +1251,7 @@ impl EditorView {
     /// session with unsaved changes (or a write in flight) blocks the move
     /// instead of being discarded; if edits land while the move is running the
     /// session stays open with its content, marked as missing from disk.
-    fn sidebar_context_trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn sidebar_context_trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.sidebar_context_menu = None;
         if self.sidebar_move_pending {
             self.status = Some(
@@ -1280,7 +1280,11 @@ impl EditorView {
             cx.notify();
             return;
         }
-        self.file_trash_in_flight.insert(path.clone());
+        if !self.file_trash_in_flight.insert(path.clone()) {
+            self.status = Some("すでにゴミ箱へ移動中です".to_owned());
+            cx.notify();
+            return;
+        }
         self.status = Some("ゴミ箱へ移動しています…".to_owned());
         let generation = self.work_folder_generation;
         cx.spawn(async move |view, cx| {

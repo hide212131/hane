@@ -1,4 +1,6 @@
+use super::image_paste::rename_plan;
 use super::*;
+use crate::clipboard_image as clip;
 
 impl EditorView {
     pub(crate) fn inline_rename_active(&self) -> bool {
@@ -513,16 +515,92 @@ impl EditorView {
                 }
             }
         }
+        // A file moved to another directory takes the generated images it
+        // refers to along, as Save As does. `Some(names)` comes from an open
+        // document (history included); `None` reads the file on disk.
+        let image_copy = (operation == InlineRenameOperation::Move
+            && kind == InlineRenameKind::File)
+            .then(|| -> Option<(PathBuf, PathBuf)> {
+                Some((from.parent()?.to_path_buf(), target.parent()?.to_path_buf()))
+            })
+            .flatten()
+            .filter(|(from_base, to_base)| from_base != to_base)
+            .map(|(from_base, to_base)| {
+                let open = self.sessions.session_for_path(&from);
+                let names = open.map(|id| self.generated_image_names(id).unwrap_or_default());
+                (from_base, to_base, names)
+            });
         cx.spawn(async move |view, cx| {
-            let (result, ancestors) = cx
+            let (result, ancestors, renamed_images, image_warning) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = match kind {
-                        InlineRenameKind::File => files.rename(&operation_from, &operation_target),
-                        InlineRenameKind::Folder => {
-                            files.rename_folder(&operation_from, &operation_target)
+                    let mut renamed_images = Vec::new();
+                    let mut image_warning = None;
+                    let mut created = Vec::new();
+                    let mut copy_error = None;
+                    let mut from_disk = false;
+                    if let Some((from_base, to_base, names)) = image_copy {
+                        from_disk = names.is_none();
+                        let names = names.unwrap_or_else(|| {
+                            std::fs::read_to_string(&operation_from)
+                                .map(|text| {
+                                    let mut names: Vec<String> = Vec::new();
+                                    for reference in clip::generated_references(&text) {
+                                        if !names.contains(&reference.file_name) {
+                                            names.push(reference.file_name);
+                                        }
+                                    }
+                                    names
+                                })
+                                .unwrap_or_default()
+                        });
+                        match clip::copy_generated_images(
+                            &from_base,
+                            &to_base,
+                            &names,
+                            &mut clip::generated_file_name,
+                        ) {
+                            Ok(copied) => {
+                                renamed_images = copied.renamed;
+                                created = copied.created;
+                            }
+                            Err(error) => copy_error = Some(error),
+                        }
+                    }
+                    let result = if let Some(error) = copy_error {
+                        Err(std::io::Error::other(format!(
+                            "画像をコピーできなかったため、移動しませんでした: {error}"
+                        )))
+                    } else {
+                        match kind {
+                            InlineRenameKind::File => {
+                                files.rename(&operation_from, &operation_target)
+                            }
+                            InlineRenameKind::Folder => {
+                                files.rename_folder(&operation_from, &operation_target)
+                            }
                         }
                     };
+                    if result.is_err() {
+                        // Nothing moved, so the copies made for it are removed.
+                        for path in created {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        renamed_images.clear();
+                    } else if from_disk && !renamed_images.is_empty() {
+                        // A file nobody has open is pointed at the renamed
+                        // copies on disk; an open one is rewritten in the view.
+                        let plan = rename_plan(std::mem::take(&mut renamed_images));
+                        let rewritten = std::fs::read_to_string(&operation_target)
+                            .ok()
+                            .and_then(|text| hane_editor::Editor::rewrite_text(&text, &*plan))
+                            .map(|text| std::fs::write(&operation_target, text));
+                        if !matches!(rewritten, Some(Ok(()))) {
+                            image_warning = Some(
+                                "移動しましたが、画像の参照を更新できませんでした".to_owned(),
+                            );
+                        }
+                    }
                     // The containing directory's own entry changed with the
                     // rename, so its real modified time is acquired here
                     // too. A failed rename never touched the filesystem, so
@@ -532,7 +610,7 @@ impl EditorView {
                     } else {
                         Vec::new()
                     };
-                    (result, ancestors)
+                    (result, ancestors, renamed_images, image_warning)
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
@@ -543,6 +621,8 @@ impl EditorView {
                     kind,
                     tickets,
                     ancestors,
+                    renamed_images,
+                    image_warning,
                 };
                 view.finish_inline_rename(attempt, result, cx);
             });
@@ -564,6 +644,8 @@ impl EditorView {
             kind,
             tickets,
             ancestors,
+            renamed_images,
+            image_warning,
         } = attempt;
         let is_move = operation == InlineRenameOperation::Move;
         if is_move {
@@ -597,6 +679,18 @@ impl EditorView {
                             folder.rename(&from, &target);
                         }
                         self.recent.rename(&from, &target);
+                        if !renamed_images.is_empty()
+                            && let Some(id) = self.sessions.session_for_path(&target)
+                        {
+                            // The copies took other names; the open document
+                            // (history included) follows them.
+                            if let Some(session) = self.sessions.get_mut(id) {
+                                session
+                                    .editor_mut()
+                                    .defer_rewrite(rename_plan(renamed_images));
+                            }
+                            self.refresh_after_save_rewrite(id, cx);
+                        }
                     }
                     InlineRenameKind::Folder => {
                         self.sessions.rename_folder(&from, &target);
@@ -613,7 +707,7 @@ impl EditorView {
                     self.status = Some(format!("Recent files failed: {error}"));
                 } else {
                     let done = if is_move { "Moved" } else { "Renamed" };
-                    self.status = Some(done.to_owned());
+                    self.status = Some(image_warning.unwrap_or_else(|| done.to_owned()));
                 }
                 // After the status above, so a pin save warning is not
                 // overwritten by it.
