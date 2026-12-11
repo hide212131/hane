@@ -38,11 +38,11 @@ pub(crate) mod validation_feed;
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// Interim (1xx) answers skipped before the final response head.
-const MAX_INTERIM_RESPONSES: usize = 8;
+const MAX_RESPONSE_INTERIM_RESPONSES: usize = 8;
 const MAX_LINE_BYTES: usize = 1024;
 const HTTPS_PORT: u16 = 443;
 /// Interim (1xx) answers tolerated before the final CONNECT answer.
-const MAX_INTERIM_RESPONSES: usize = 4;
+const MAX_CONNECT_INTERIM_RESPONSES: usize = 4;
 
 /// Resolves `(host, port)` to socket addresses. Production uses the system
 /// resolver; tests substitute a fixed table.
@@ -343,7 +343,7 @@ fn read_connect_answer<S: Read>(stream: &mut S) -> Result<(), TransportError> {
             101 => return Err(connect_malformed("protocol switch")),
             100..=199 => {
                 interim += 1;
-                if interim > MAX_INTERIM_RESPONSES {
+                if interim > MAX_CONNECT_INTERIM_RESPONSES {
                     return Err(connect_malformed("too many interim answers"));
                 }
                 read_connect_headers(stream, &mut used)?;
@@ -1002,7 +1002,7 @@ impl HttpsTransport {
             let head = parse_head(&raw)?;
             if (100..200).contains(&head.status) && head.status != 101 {
                 interim += 1;
-                if interim > MAX_INTERIM_RESPONSES {
+                if interim > MAX_RESPONSE_INTERIM_RESPONSES {
                     return Err(failure(
                         TransportFailure::Other,
                         "too many interim responses",
