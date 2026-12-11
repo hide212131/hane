@@ -86,6 +86,18 @@ impl GraphHttp for GraphHttpAdapter {
         )
     }
 
+    fn post_json(&self, url: &str, bearer: &str, json: &str) -> Result<GraphHttpReply, String> {
+        if bearer.chars().any(|c| c.is_ascii_control() || c == ' ') {
+            return Err("the access token is not usable".to_owned());
+        }
+        self.exchange(
+            url,
+            "POST",
+            &format!("Content-Type: application/json\r\nAuthorization: Bearer {bearer}\r\n"),
+            Some(json.as_bytes()),
+        )
+    }
+
     fn get_json(&self, url: &str, bearer: &str) -> Result<GraphHttpReply, String> {
         if bearer.chars().any(|c| c.is_ascii_control() || c == ' ') {
             return Err("the access token is not usable".to_owned());

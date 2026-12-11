@@ -175,6 +175,8 @@ pub trait GraphHttp: Send + Sync {
     fn post_form(&self, url: &str, form: &str) -> Result<GraphHttpReply, String>;
     /// GETs a JSON document with a bearer token.
     fn get_json(&self, url: &str, bearer: &str) -> Result<GraphHttpReply, String>;
+    /// POSTs a JSON document with a bearer token.
+    fn post_json(&self, url: &str, bearer: &str, json: &str) -> Result<GraphHttpReply, String>;
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +351,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -386,7 +388,7 @@ pub enum Redirect {
     Ignore,
 }
 
-fn sanitize_error_code(code: &str) -> String {
+pub(crate) fn sanitize_error_code(code: &str) -> String {
     let cleaned: String = code
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -1161,6 +1163,15 @@ mod tests {
                 .unwrap()
                 .push((url.to_owned(), form.to_owned()));
             self.post_answers.lock().unwrap().remove(0)
+        }
+
+        fn post_json(
+            &self,
+            _url: &str,
+            _bearer: &str,
+            _json: &str,
+        ) -> Result<GraphHttpReply, String> {
+            Err("unused".to_owned())
         }
 
         fn get_json(&self, _url: &str, _bearer: &str) -> Result<GraphHttpReply, String> {

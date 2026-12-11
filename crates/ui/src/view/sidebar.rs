@@ -1149,6 +1149,11 @@ impl EditorView {
         self.copy_onedrive_link(Some(path), cx);
     }
 
+    fn sidebar_context_copy_onedrive_share_link(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.sidebar_context_menu = None;
+        self.copy_onedrive_share_link(Some(path), cx);
+    }
+
     /// The session a sidebar Save As acts on, resolved from the clicked row.
     /// A file row that is not open has no document to save, so it yields
     /// `None` rather than loading one on the pointer path.
@@ -1412,6 +1417,16 @@ impl EditorView {
                             view.sidebar_context_copy_onedrive_link(onedrive_path.clone(), cx)
                         },
                     ));
+                    let share_path = path.clone();
+                    items.push(self.file_tab_context_menu_item(
+                        "sidebar-context-copy-onedrive-share-link",
+                        "共有リンクをコピー",
+                        true,
+                        cx,
+                        move |view, _, _, cx| {
+                            view.sidebar_context_copy_onedrive_share_link(share_path.clone(), cx)
+                        },
+                    ));
                 }
                 let save_as_target = menu.target.clone();
                 items.push(self.file_tab_context_menu_item(
@@ -1488,6 +1503,16 @@ impl EditorView {
                         cx,
                         move |view, _, _, cx| {
                             view.sidebar_context_copy_onedrive_link(onedrive_path.clone(), cx)
+                        },
+                    ));
+                    let share_path = path.clone();
+                    items.push(self.file_tab_context_menu_item(
+                        "sidebar-context-copy-onedrive-share-link",
+                        "共有リンクをコピー",
+                        true,
+                        cx,
+                        move |view, _, _, cx| {
+                            view.sidebar_context_copy_onedrive_share_link(share_path.clone(), cx)
                         },
                     ));
                 }

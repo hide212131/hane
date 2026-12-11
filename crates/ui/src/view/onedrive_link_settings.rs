@@ -45,6 +45,9 @@ pub(super) struct OneDriveAuthState {
     message: Option<String>,
     client_id_input: Option<Entity<InputState>>,
     _client_id_subscription: Option<Subscription>,
+    /// The direct URL whose share link is issued once the sign-in that the
+    /// "共有リンクをコピー" menu item started succeeds.
+    share_after_sign_in: Option<String>,
 }
 
 impl EditorView {
@@ -279,12 +282,21 @@ impl EditorView {
             return;
         }
         self.onedrive_auth.pending = None;
+        let follow_up = self.onedrive_auth.share_after_sign_in.take();
         match result {
             Ok(tokens) => {
                 self.onedrive_auth.signed_in = Some(tokens.account_label());
                 self.onedrive_auth.message = Some("サインインしました".to_owned());
+                if let Some(direct_url) = follow_up {
+                    self.begin_onedrive_share(direct_url, cx);
+                }
             }
-            Err(error) => self.onedrive_auth.message = Some(error.to_string()),
+            Err(error) => {
+                if follow_up.is_some() {
+                    self.status = Some(format!("共有リンクを発行できませんでした: {error}"));
+                }
+                self.onedrive_auth.message = Some(error.to_string());
+            }
         }
         cx.notify();
     }
@@ -294,8 +306,137 @@ impl EditorView {
         if let Some(pending) = self.onedrive_auth.pending.take() {
             pending.cancel.store(true, Ordering::SeqCst);
             self.onedrive_auth.message = Some(AuthError::Cancelled.to_string());
+            if self.onedrive_auth.share_after_sign_in.take().is_some() {
+                self.status = Some(format!(
+                    "共有リンクを発行できませんでした: {}",
+                    AuthError::Cancelled
+                ));
+            }
             cx.notify();
         }
+    }
+
+    /// The "共有リンクをコピー" action: resolves `path` to its direct URL and
+    /// issues a share link for it. A signed-out user is signed in first and the
+    /// issue then continues.
+    pub(super) fn copy_onedrive_share_link(
+        &mut self,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tab_context_menu = None;
+        let Some(direct_url) = path.and_then(|path| self.onedrive_link_for(&path)) else {
+            self.status = Some("共有リンクを作成できません".to_owned());
+            cx.notify();
+            return;
+        };
+        self.begin_onedrive_share(direct_url, cx);
+    }
+
+    fn begin_onedrive_share(&mut self, direct_url: String, cx: &mut Context<Self>) {
+        let Some(client_id) = onedrive_graph::effective_client_id(&self.settings.onedrive_client_id)
+        else {
+            self.status = Some(format!(
+                "共有リンクを発行できませんでした: {}",
+                AuthError::NoClientId
+            ));
+            cx.notify();
+            return;
+        };
+        let (Some(http), Some(vault)) = (
+            self.onedrive_auth.http.clone(),
+            self.onedrive_auth.vault.clone(),
+        ) else {
+            self.status = Some(format!(
+                "共有リンクを発行できませんでした: {}",
+                AuthError::NoTransport
+            ));
+            cx.notify();
+            return;
+        };
+        match vault.load() {
+            Ok(Some(_)) => self.issue_onedrive_share_link(direct_url, client_id, http, vault, cx),
+            Ok(None) => {
+                if self.onedrive_auth.pending.is_some() {
+                    self.status = Some(
+                        "サインインの完了後にもう一度「共有リンクをコピー」を選んでください"
+                            .to_owned(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.onedrive_auth.share_after_sign_in = Some(direct_url);
+                self.start_onedrive_sign_in(cx);
+                if self.onedrive_auth.pending.is_some() {
+                    self.status = Some(
+                        "ブラウザでサインインしてください。完了すると共有リンクを発行します"
+                            .to_owned(),
+                    );
+                } else {
+                    self.onedrive_auth.share_after_sign_in = None;
+                    let reason = self
+                        .onedrive_auth
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| AuthError::NotSignedIn.to_string());
+                    self.status = Some(format!("共有リンクを発行できませんでした: {reason}"));
+                }
+                cx.notify();
+            }
+            Err(error) => {
+                self.status = Some(format!("共有リンクを発行できませんでした: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Resolves the item and calls `createLink` off the UI thread; the result
+    /// lands in the status line and, on success, on the clipboard.
+    fn issue_onedrive_share_link(
+        &mut self,
+        direct_url: String,
+        client_id: String,
+        http: Arc<dyn GraphHttp>,
+        vault: TokenVault,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = ShareScope::parse(&self.settings.onedrive_link_scope);
+        self.status = Some("共有リンクを発行しています…".to_owned());
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::onedrive_share::create_share_link(
+                        &*http,
+                        &vault,
+                        &client_id,
+                        &direct_url,
+                        scope,
+                        onedrive_graph::unix_now(),
+                    )
+                })
+                .await;
+            let _ = view.update(cx, |view, cx| view.finish_onedrive_share(result, cx));
+        })
+        .detach();
+    }
+
+    fn finish_onedrive_share(
+        &mut self,
+        result: Result<String, crate::onedrive_share::ShareError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(link) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                self.status = Some("共有リンクをコピーしました".to_owned());
+            }
+            Err(error) => {
+                self.status = Some(format!("共有リンクを発行できませんでした: {error}"));
+            }
+        }
+        cx.notify();
     }
 
     /// Removes the stored tokens.
@@ -730,6 +871,49 @@ mod tests {
             assert_eq!(
                 view.onedrive_auth.message.as_deref(),
                 Some("サインインがタイムアウトしました")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_finished_share_copies_the_link_and_a_failed_one_only_reports(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = isolated_view(StateStores::memory(), cx);
+        view.update(cx, |view, cx| {
+            view.finish_onedrive_share(Err(crate::onedrive_share::ShareError::BadResponse), cx);
+            assert!(
+                view.status
+                    .as_deref()
+                    .is_some_and(|status| status.starts_with("共有リンクを発行できませんでした"))
+            );
+        });
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
+        view.update(cx, |view, cx| {
+            view.finish_onedrive_share(Ok("https://1drv.ms/t/s!abc".to_owned()), cx);
+            assert_eq!(view.status.as_deref(), Some("共有リンクをコピーしました"));
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("https://1drv.ms/t/s!abc".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    fn a_cancelled_sign_in_drops_the_pending_share_and_says_so(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = isolated_view(StateStores::memory(), cx);
+        view.update(cx, |view, cx| {
+            view.onedrive_auth.pending = Some(PendingSignIn {
+                id: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            view.onedrive_auth.share_after_sign_in = Some("https://d.docs.live.net/A/b".into());
+            view.cancel_onedrive_sign_in(cx);
+            assert!(view.onedrive_auth.share_after_sign_in.is_none());
+            assert!(
+                view.status
+                    .as_deref()
+                    .is_some_and(|status| status.contains("サインインを取り消しました"))
             );
         });
     }

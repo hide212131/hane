@@ -25,6 +25,7 @@ mod line;
 mod mermaid;
 pub mod onedrive_graph;
 mod onedrive_link;
+mod onedrive_share;
 mod paper_texture;
 mod proxy_secret;
 mod ranges;

@@ -6356,13 +6356,24 @@ impl EditorView {
         let onedrive_path = path
             .clone()
             .filter(|path| self.onedrive_link_for(path).is_some());
-        let onedrive_item = onedrive_path.map(|onedrive_path| {
+        let onedrive_item = onedrive_path.clone().map(|onedrive_path| {
             self.file_tab_context_menu_item(
                 "file-tab-context-copy-onedrive-link",
                 "OneDrive/SharePoint リンクをコピー",
                 true,
                 cx,
                 move |view, _, _, cx| view.copy_onedrive_link(Some(onedrive_path.clone()), cx),
+            )
+        });
+        let onedrive_share_item = onedrive_path.map(|onedrive_path| {
+            self.file_tab_context_menu_item(
+                "file-tab-context-copy-onedrive-share-link",
+                "共有リンクをコピー",
+                true,
+                cx,
+                move |view, _, _, cx| {
+                    view.copy_onedrive_share_link(Some(onedrive_path.clone()), cx)
+                },
             )
         });
 
@@ -6420,6 +6431,7 @@ impl EditorView {
         menu_element
             .child(copy_item)
             .children(onedrive_item)
+            .children(onedrive_share_item)
             .child(save_as_item)
             .child(close_item)
     }
@@ -17141,6 +17153,56 @@ mod tests {
         assert!(cx
             .debug_bounds("file-tab-context-copy-onedrive-link")
             .is_none());
+        assert!(cx
+            .debug_bounds("file-tab-context-copy-onedrive-share-link")
+            .is_none());
+    }
+
+    #[gpui::test]
+    fn onedrive_share_link_item_sits_next_to_the_direct_link_item(cx: &mut gpui::TestAppContext) {
+        let path = PathBuf::from("同期 フォルダ/note.md");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let sessions = SessionSet::with_loaded(LoadedFile {
+                document: RopeBuffer::from_text("body\n"),
+                identity: hane_session::FileIdentity::lexical(path),
+                stamp: None,
+                fingerprint: None,
+            });
+            let mut view = EditorView::from_sessions(
+                sessions,
+                Arc::new(OsFileService),
+                StateStores::memory(),
+                cx,
+            );
+            view.settings.onedrive_link_mappings =
+                r#"[{"local":"同期 フォルダ","url":"https://d.docs.live.net/ABC/"}]"#.to_owned();
+            view
+        });
+        cx.simulate_resize(gpui::size(px(640.0), px(240.0)));
+        cx.run_until_parked();
+
+        let tab = cx
+            .debug_bounds("file-tab-first")
+            .expect("file tab rendered");
+        cx.simulate_mouse_down(tab.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(tab.center(), MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert!(cx
+            .debug_bounds("file-tab-context-copy-onedrive-link")
+            .is_some());
+        let item = cx
+            .debug_bounds("file-tab-context-copy-onedrive-share-link")
+            .expect("share link item rendered");
+        // Without a client ID nothing is issued and the status says why.
+        cx.simulate_click(item.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.file_tab_context_menu.is_none());
+            let status = view.status.clone().unwrap_or_default();
+            assert!(status.contains("共有リンクを発行できませんでした"), "{status}");
+        });
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
     }
 
     #[gpui::test]
