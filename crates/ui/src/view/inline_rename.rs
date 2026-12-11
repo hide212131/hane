@@ -645,6 +645,11 @@ impl EditorView {
             self.save_session(id, pending, cx);
         }
         self.retry_deferred_title_sync(cx);
+        // A restore that waited for this move continues now that it has
+        // landed (or failed).
+        if is_move && self.restoring_path.is_none() {
+            self.open_next_restore_file(cx);
+        }
         // Publish the exact state from every session before the next render.
         self.sync_external_open_guard();
         cx.notify();
@@ -685,6 +690,11 @@ impl EditorView {
             .latest_open_target
             .take()
             .map(|path| rebase(&path).unwrap_or(path));
+        let restore = std::mem::take(&mut self.pending_restore);
+        self.pending_restore = restore
+            .into_iter()
+            .map(|path| rebase(&path).unwrap_or(path))
+            .collect();
     }
 
     /// Cancels an editable rename and reports whether the caller may proceed

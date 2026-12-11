@@ -313,6 +313,10 @@ pub(super) struct ImagePasteState {
     /// Dropped (and the copies removed unless something refers to them) when
     /// that exact write does not land.
     save_as_copies: std::collections::HashMap<SessionId, SaveAsCopies>,
+    /// Save As destinations whose generated-image copy is still running or
+    /// being prepared, before any write exists for them. A sidebar move must
+    /// not bring a not-yet-loaded file onto such a destination meanwhile.
+    save_as_reservations: std::collections::HashMap<SessionId, PathBuf>,
 }
 
 /// The images a running Save As created in the target directory.
@@ -903,6 +907,7 @@ impl EditorView {
         };
         let from = ticket.from.clone();
         let to = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.image_paste.save_as_reservations.insert(id, path);
         self.status = Some("画像をコピーしています…".to_owned());
         cx.spawn(async move |view, cx| {
             let result = cx
@@ -915,6 +920,15 @@ impl EditorView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Whether a Save As still copying its generated images will write to
+    /// `folder` or somewhere under it.
+    pub(super) fn save_as_copy_reserved_under(&self, folder: &Path) -> bool {
+        self.image_paste
+            .save_as_reservations
+            .values()
+            .any(|path| path.starts_with(folder))
     }
 
     fn plan_generated_image_copy(
@@ -1107,6 +1121,7 @@ impl EditorView {
         let copied = match result {
             Ok(copied) => copied,
             Err(error) => {
+                self.image_paste.save_as_reservations.remove(&ticket.id);
                 // Nothing was saved and nothing the copy created is left; the
                 // text, the images and the unsaved state are as they were.
                 if same_instance {
@@ -1119,6 +1134,7 @@ impl EditorView {
             }
         };
         if !current {
+            self.image_paste.save_as_reservations.remove(&ticket.id);
             self.abandon_save_as_copy(
                 &ticket,
                 &copied,
@@ -1199,6 +1215,9 @@ impl EditorView {
         rewrite: Option<(Arc<hane_editor::RewritePlan>, Option<hane_editor::PreparedRewrite>)>,
         cx: &mut Context<Self>,
     ) {
+        // The write below (or the abandonment) takes over from here: a
+        // started write is covered by the session's own in-flight target.
+        self.image_paste.save_as_reservations.remove(&ticket.id);
         let same_instance = self.document_instance(ticket.id) == Some(ticket.instance);
         let current = same_instance
             && self

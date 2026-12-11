@@ -758,6 +758,14 @@ impl EditorView {
                         let drag_foreground = self.theme.sidebar_foreground;
                         let drop_path = path.clone();
                         let highlight_path = path.clone();
+                        // Names already known in this folder, so the drag
+                        // highlight skips a drop that would be a name
+                        // conflict without touching the disk while drawing.
+                        let known_children: Vec<PathBuf> = folder
+                            .children()
+                            .iter()
+                            .map(|child| child.path().to_path_buf())
+                            .collect();
                         let menu_path = path.clone();
                         let pin_relative = self.pin_relative(&path);
                         let pinned = pin_relative
@@ -810,8 +818,10 @@ impl EditorView {
                                     &item.path,
                                     item.kind,
                                     &highlight_path,
-                                    |_| false,
-                                ) != SidebarMovePlan::NoOp;
+                                    |target| known_children.iter().any(|known| known == target),
+                                ) == SidebarMovePlan::Move(highlight_path.join(
+                                    item.path.file_name().unwrap_or_default(),
+                                ));
                                 if valid {
                                     style.bg(rgb(drag_background))
                                 } else {
@@ -1243,6 +1253,14 @@ impl EditorView {
     /// session stays open with its content, marked as missing from disk.
     fn sidebar_context_trash(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.sidebar_context_menu = None;
+        if self.sidebar_move_pending {
+            self.status = Some(
+                "ファイルを移動中のため、ゴミ箱へ移動できません。完了後にやり直してください"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
         if !self.cancel_inline_rename(cx) {
             return;
         }
@@ -2499,6 +2517,9 @@ impl EditorView {
                 .sessions
                 .sessions()
                 .any(|session| session.writes_under_folder(&target))
+            // A Save As still copying its images has no write yet, but its
+            // destination is already claimed.
+            || self.save_as_copy_reserved_under(&target)
         {
             self.status = Some("Move deferred while another operation is in progress".to_owned());
             cx.notify();

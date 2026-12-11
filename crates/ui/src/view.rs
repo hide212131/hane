@@ -3826,6 +3826,17 @@ impl EditorView {
     }
 
     fn open_next_restore_file(&mut self, cx: &mut Context<Self>) {
+        // A load would be refused while a sidebar move is applied; keep the
+        // queue and resume from the move's completion instead of dropping it.
+        if self.sidebar_move_pending {
+            if !self.pending_restore.is_empty() {
+                self.status = Some(
+                    "ファイルを移動中のため、復元を待機しています。完了後に再開します".to_owned(),
+                );
+                cx.notify();
+            }
+            return;
+        }
         while let Some(next) = self.pending_restore.pop_front() {
             self.open_work_folder_entry(&next, cx);
             if self.loading_paths.contains(&next) {
