@@ -29,6 +29,8 @@ pub(super) struct OneDriveLinkRow {
 struct PendingSignIn {
     id: u64,
     cancel: Arc<AtomicBool>,
+    /// The generation the attempt's own credential write produced.
+    saved: Arc<std::sync::Mutex<Option<u64>>>,
 }
 
 /// The sign-in half of the card (Issue #815 phase 2, step 1). Tokens are never
@@ -194,7 +196,13 @@ impl EditorView {
         };
         match vault.load() {
             Ok(tokens) => {
-                self.onedrive_auth.signed_in = tokens.as_ref().map(StoredTokens::account_label);
+                // Tokens issued to another client ID are not usable, so the
+                // card shows signed out and offers the sign-in again.
+                let current = onedrive_graph::effective_client_id(&self.settings.onedrive_client_id);
+                self.onedrive_auth.signed_in = tokens
+                    .filter(|tokens| current.as_deref() == Some(tokens.client_id.as_str()))
+                    .as_ref()
+                    .map(StoredTokens::account_label);
             }
             Err(error) => {
                 self.onedrive_auth.signed_in = None;
@@ -211,6 +219,9 @@ impl EditorView {
         }
         self.settings.onedrive_client_id = value.to_owned();
         self.store_settings();
+        if self.onedrive_auth.pending.is_none() {
+            self.reload_onedrive_sign_in_state();
+        }
         cx.notify();
     }
 
@@ -260,6 +271,7 @@ impl EditorView {
         self.onedrive_auth.pending = Some(PendingSignIn {
             id,
             cancel: attempt.cancel_handle(),
+            saved: attempt.saved_handle(),
         });
         self.onedrive_auth.message =
             Some("ブラウザでサインインしてください。完了するとここに反映されます".to_owned());
@@ -309,7 +321,18 @@ impl EditorView {
     pub(crate) fn cancel_onedrive_sign_in(&mut self, cx: &mut Context<Self>) {
         if let Some(pending) = self.onedrive_auth.pending.take() {
             pending.cancel.store(true, Ordering::SeqCst);
-            self.onedrive_auth.message = Some(AuthError::Cancelled.to_string());
+            // The attempt may have saved its tokens just before the flag was
+            // set; withdraw exactly those (never another attempt's).
+            let discard = self
+                .onedrive_auth
+                .vault
+                .as_ref()
+                .map(|vault| vault.discard_sign_in(&pending.saved));
+            self.reload_onedrive_sign_in_state();
+            self.onedrive_auth.message = Some(match discard {
+                Some(Err(error)) => error.to_string(),
+                _ => AuthError::Cancelled.to_string(),
+            });
             if self.onedrive_auth.share_after_sign_in.take().is_some() {
                 self.status = Some(format!(
                     "共有リンクを発行できませんでした: {}",
@@ -359,8 +382,11 @@ impl EditorView {
             return;
         };
         match vault.load() {
-            Ok(Some(_)) => self.issue_onedrive_share_link(direct_url, client_id, http, vault, cx),
-            Ok(None) => {
+            Ok(Some(tokens)) if tokens.client_id == client_id => {
+                self.issue_onedrive_share_link(direct_url, client_id, http, vault, cx)
+            }
+            // Signed out, or signed in under another client ID: sign in again.
+            Ok(_) => {
                 if self.onedrive_auth.pending.is_some() {
                     self.status = Some(
                         "サインインの完了後にもう一度「共有リンクをコピー」を選んでください"
@@ -850,7 +876,13 @@ mod tests {
             .unwrap();
         view.update_in(cx, |view, window, cx| {
             view.onedrive_auth.vault = Some(vault.clone());
+            view.settings.onedrive_client_id = "cid".to_owned();
             view.begin_onedrive_link_settings(window, cx);
+            assert_eq!(view.onedrive_sign_in_line(), "サインイン済み: 山田 太郎");
+            // Another client ID: the old sign-in is not shown as usable.
+            view.set_onedrive_client_id("other", cx);
+            assert_eq!(view.onedrive_sign_in_line(), "未サインイン");
+            view.set_onedrive_client_id("cid", cx);
             assert_eq!(view.onedrive_sign_in_line(), "サインイン済み: 山田 太郎");
             view.sign_out_of_onedrive(cx);
             assert_eq!(view.onedrive_sign_in_line(), "未サインイン");
@@ -866,6 +898,7 @@ mod tests {
             view.onedrive_auth.pending = Some(PendingSignIn {
                 id: 2,
                 cancel: Arc::new(AtomicBool::new(false)),
+                saved: Arc::new(std::sync::Mutex::new(None)),
             });
             let tokens = StoredTokens {
                 access_token: "AT".to_owned(),
@@ -883,6 +916,7 @@ mod tests {
             view.onedrive_auth.pending = Some(PendingSignIn {
                 id: 3,
                 cancel: Arc::new(AtomicBool::new(false)),
+                saved: Arc::new(std::sync::Mutex::new(None)),
             });
             view.finish_onedrive_sign_in(3, Err(AuthError::Timeout), cx);
             assert_eq!(
@@ -938,6 +972,7 @@ mod tests {
             view.onedrive_auth.pending = Some(PendingSignIn {
                 id: 1,
                 cancel: Arc::new(AtomicBool::new(false)),
+                saved: Arc::new(std::sync::Mutex::new(None)),
             });
             view.onedrive_auth.share_after_sign_in = Some("https://d.docs.live.net/A/b".into());
             view.cancel_onedrive_sign_in(cx);

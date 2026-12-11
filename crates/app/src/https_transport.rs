@@ -37,6 +37,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 pub(crate) mod validation_feed;
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Interim (1xx) answers skipped before the final response head.
+const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_LINE_BYTES: usize = 1024;
 const HTTPS_PORT: u16 = 443;
 /// Interim (1xx) answers tolerated before the final CONNECT answer.
@@ -93,7 +95,7 @@ struct SharedParts {
 /// request instead of at startup, so launching the app does no update work.
 pub struct LazyHttpsTransport {
     network: NetworkProvider,
-    shared: Arc<std::sync::OnceLock<Result<SharedParts, String>>>,
+    shared: Arc<std::sync::OnceLock<SharedParts>>,
 }
 
 /// Yields the network snapshot to use right now. A request made through the
@@ -134,23 +136,26 @@ impl LazyHttpsTransport {
         extra_head: &str,
         body: Option<&[u8]>,
     ) -> Result<Response, TransportError> {
-        let parts = self.shared.get_or_init(|| {
-            native_tls_config().map(|config| SharedParts {
-                config,
-                dns_in_flight: Arc::new(AtomicBool::new(false)),
-            })
-        });
-        match parts {
-            Ok(parts) => HttpsTransport {
-                config: Arc::clone(&parts.config),
-                dns_in_flight: Arc::clone(&parts.dns_in_flight),
-                network: (self.network)(),
-                lookup: Arc::new(system_lookup),
-                direct_port: HTTPS_PORT,
-            }
-            .send(request, method, extra_head, body),
-            Err(detail) => Err(failure(TransportFailure::Tls, detail.clone())),
+        // Only a successful configuration is cached, so a failed trust-store
+        // read is retried by the next request.
+        let parts = match self.shared.get() {
+            Some(parts) => parts,
+            None => match native_tls_config() {
+                Ok(config) => self.shared.get_or_init(|| SharedParts {
+                    config,
+                    dns_in_flight: Arc::new(AtomicBool::new(false)),
+                }),
+                Err(detail) => return Err(failure(TransportFailure::Tls, detail)),
+            },
+        };
+        HttpsTransport {
+            config: Arc::clone(&parts.config),
+            dns_in_flight: Arc::clone(&parts.dns_in_flight),
+            network: (self.network)(),
+            lookup: Arc::new(system_lookup),
+            direct_port: HTTPS_PORT,
         }
+        .send(request, method, extra_head, body)
     }
 }
 
@@ -971,26 +976,42 @@ impl HttpsTransport {
             .and_then(|()| tls.inner.flush())
             .map_err(|error| map_io(&error))?;
 
-        let mut raw = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            let read = tls.read(&mut byte).map_err(|error| map_io(&error))?;
-            if read == 0 {
-                return Err(failure(
-                    TransportFailure::Disconnected,
-                    "connection closed before the response head ended",
-                ));
+        // Interim 1xx answers (100, 103 Early Hints, ...) are skipped, within
+        // the request's own deadline and a fixed count, up to the final head.
+        let mut interim = 0usize;
+        let head = loop {
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                let read = tls.read(&mut byte).map_err(|error| map_io(&error))?;
+                if read == 0 {
+                    return Err(failure(
+                        TransportFailure::Disconnected,
+                        "connection closed before the response head ended",
+                    ));
+                }
+                raw.push(byte[0]);
+                if raw.ends_with(b"\r\n\r\n") {
+                    raw.truncate(raw.len() - 4);
+                    break;
+                }
+                if raw.len() > MAX_HEAD_BYTES {
+                    return Err(failure(TransportFailure::Other, "response head is too large"));
+                }
             }
-            raw.push(byte[0]);
-            if raw.ends_with(b"\r\n\r\n") {
-                raw.truncate(raw.len() - 4);
-                break;
+            let head = parse_head(&raw)?;
+            if (100..200).contains(&head.status) && head.status != 101 {
+                interim += 1;
+                if interim > MAX_INTERIM_RESPONSES {
+                    return Err(failure(
+                        TransportFailure::Other,
+                        "too many interim responses",
+                    ));
+                }
+                continue;
             }
-            if raw.len() > MAX_HEAD_BYTES {
-                return Err(failure(TransportFailure::Other, "response head is too large"));
-            }
-        }
-        let head = parse_head(&raw)?;
+            break head;
+        };
         let framing = if head.chunked {
             Framing::Chunked {
                 chunk_remaining: 0,

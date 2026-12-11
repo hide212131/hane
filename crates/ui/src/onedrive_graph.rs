@@ -215,78 +215,12 @@ pub fn base64url_encode(input: &[u8]) -> String {
     out
 }
 
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-    0xc67178f2,
-];
-
-/// SHA-256 (FIPS 180-4). Only used for the PKCE challenge, whose input is a
-/// short ASCII string.
+/// SHA-256 (via `ring`). Only used for the PKCE challenge.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut message = data.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    let bit_length = u64::try_from(data.len()).unwrap_or(u64::MAX).wrapping_mul(8);
-    message.extend_from_slice(&bit_length.to_be_bytes());
-
-    for block in message.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[index] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for (constant, word) in SHA256_K.iter().zip(w.iter()) {
-            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choice = (e & f) ^ (!e & g);
-            let temp1 = h
-                .wrapping_add(big_s1)
-                .wrapping_add(choice)
-                .wrapping_add(*constant)
-                .wrapping_add(*word);
-            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = big_s0.wrapping_add(majority);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(value);
-        }
-    }
-
-    let mut digest = [0u8; 32];
-    for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        chunk.copy_from_slice(&word.to_be_bytes());
-    }
-    digest
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
 }
 
 /// `n` bytes from the operating system's cryptographic random source.
@@ -709,6 +643,9 @@ const CHUNK_CHARS: usize = 500;
 const CHUNK_HEADER: &str = "hane-chunks:";
 /// More chunks than any real document needs; a larger count is corrupt.
 const MAX_CHUNKS: usize = 64;
+/// The two chunk slots a document alternates between.
+const SLOT_A: &str = "a";
+const SLOT_B: &str = "b";
 
 /// The Graph tokens in the OS credential store, under their own service name.
 /// There is no plaintext fallback.
@@ -742,23 +679,29 @@ impl TokenVault {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn chunk_ref(index: usize) -> CredentialRef {
-        CredentialRef::from_persisted(format!("{TOKEN_ENTRY}-{index}"))
+    /// The entry of chunk `index` (1 and up) in slot `tag`. The legacy layout
+    /// has an empty tag.
+    fn chunk_ref(tag: &str, index: usize) -> CredentialRef {
+        if tag.is_empty() {
+            CredentialRef::from_persisted(format!("{TOKEN_ENTRY}-{index}"))
+        } else {
+            CredentialRef::from_persisted(format!("{TOKEN_ENTRY}-{tag}-{index}"))
+        }
     }
 
     fn store_error(error: impl std::fmt::Display) -> AuthError {
         AuthError::Store(error.to_string())
     }
 
-    /// The number of entries a stored document occupies (1 for a legacy whole
-    /// document, 0 for none). Unreadable entries count as 0.
-    fn stored_chunk_count(&self) -> usize {
+    /// The slot and the number of entries the stored document occupies (a
+    /// legacy whole document counts 1, none 0). Unreadable entries count 0.
+    fn stored_layout(&self) -> (&'static str, usize) {
         match self.store.get(&self.entry) {
             Ok(Some(text)) => match parse_chunk_header(&text) {
-                Some((count, _)) => count,
-                None => 1,
+                Some((count, tag, _)) => (tag, count),
+                None => ("", 1),
             },
-            _ => 0,
+            _ => ("", 0),
         }
     }
 
@@ -769,20 +712,28 @@ impl TokenVault {
             .chunks(CHUNK_CHARS)
             .map(|chunk| chunk.iter().collect())
             .collect();
-        let previous = self.stored_chunk_count();
+        // Refused before anything is written: a document the loader would
+        // reject must not replace a readable one.
+        if chunks.len() > MAX_CHUNKS {
+            return Err(Self::store_error("トークンが大きすぎます"));
+        }
+        let (previous_tag, previous) = self.stored_layout();
+        // The new chunks go to the slot the stored document does not use, so
+        // a failure part-way never mixes old and new chunks.
+        let tag = if previous_tag == SLOT_A { SLOT_B } else { SLOT_A };
         for (index, chunk) in chunks.iter().enumerate().skip(1) {
             self.store
-                .set(&Self::chunk_ref(index), chunk)
+                .set(&Self::chunk_ref(tag, index), chunk)
                 .map_err(Self::store_error)?;
         }
-        // The first entry goes last, so a failure part-way leaves the old
-        // document readable.
-        let first = format!("{CHUNK_HEADER}{}:{}", chunks.len(), chunks[0]);
+        // The first entry switches the slot, and goes last, so a failure
+        // part-way leaves the old document readable.
+        let first = format!("{CHUNK_HEADER}{}:{tag}:{}", chunks.len(), chunks[0]);
         self.store
             .set(&self.entry, &first)
             .map_err(Self::store_error)?;
-        for index in chunks.len()..previous {
-            let _ = self.store.delete(&Self::chunk_ref(index));
+        for index in 1..previous {
+            let _ = self.store.delete(&Self::chunk_ref(previous_tag, index));
         }
         Ok(())
     }
@@ -791,14 +742,14 @@ impl TokenVault {
         let Some(first) = self.store.get(&self.entry).map_err(Self::store_error)? else {
             return Ok(None);
         };
-        let Some((count, head)) = parse_chunk_header(&first) else {
+        let Some((count, tag, head)) = parse_chunk_header(&first) else {
             return Ok(StoredTokens::from_json(&first));
         };
         let mut json = head.to_owned();
         for index in 1..count {
             match self
                 .store
-                .get(&Self::chunk_ref(index))
+                .get(&Self::chunk_ref(tag, index))
                 .map_err(Self::store_error)?
             {
                 Some(chunk) => json.push_str(&chunk),
@@ -809,16 +760,26 @@ impl TokenVault {
     }
 
     fn clear_locked(&self) -> Result<(), AuthError> {
-        let count = self.stored_chunk_count();
+        let (tag, count) = self.stored_layout();
         let mut result = self
             .store
             .delete(&self.entry)
             .map_err(Self::store_error);
         for index in 1..count {
-            if let Err(error) = self.store.delete(&Self::chunk_ref(index))
+            if let Err(error) = self.store.delete(&Self::chunk_ref(tag, index))
                 && result.is_ok()
             {
                 result = Err(Self::store_error(error));
+            }
+        }
+        if count == 0 {
+            // No readable first entry (never written, or a previous removal
+            // failed part-way): sweep every known chunk key so no fragment
+            // stays behind.
+            for tag in ["", SLOT_A, SLOT_B] {
+                for index in 1..MAX_CHUNKS {
+                    let _ = self.store.delete(&Self::chunk_ref(tag, index));
+                }
             }
         }
         result
@@ -846,13 +807,40 @@ impl TokenVault {
         wanted: &dyn Fn() -> bool,
         tokens: &StoredTokens,
     ) -> Result<(), AuthError> {
+        self.save_sign_in_tracked(generation, wanted, tokens, &Mutex::new(None))
+    }
+
+    /// Like [`Self::save_sign_in`], and records the generation the write
+    /// produced in `saved` (under the vault lock), so the attempt's own write
+    /// can be withdrawn later with [`Self::discard_sign_in`].
+    pub fn save_sign_in_tracked(
+        &self,
+        generation: u64,
+        wanted: &dyn Fn() -> bool,
+        tokens: &StoredTokens,
+        saved: &Mutex<Option<u64>>,
+    ) -> Result<(), AuthError> {
         let mut current = self.lock();
         if *current != generation || !wanted() {
             return Err(AuthError::Cancelled);
         }
         self.write_locked(tokens)?;
         *current = current.wrapping_add(1);
+        *saved.lock().unwrap_or_else(PoisonError::into_inner) = Some(*current);
         Ok(())
+    }
+
+    /// Removes the tokens a cancelled sign-in saved. Nothing is removed when
+    /// the attempt saved nothing or the vault has changed since (another
+    /// sign-in's tokens stay).
+    pub fn discard_sign_in(&self, saved: &Mutex<Option<u64>>) -> Result<(), AuthError> {
+        let mut current = self.lock();
+        let recorded = saved.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if recorded != Some(*current) {
+            return Ok(());
+        }
+        *current = current.wrapping_add(1);
+        self.clear_locked()
     }
 
     /// Stores refreshed tokens of the identity read under `generation`.
@@ -890,11 +878,21 @@ impl TokenVault {
 }
 
 /// `(count, first chunk)` of a chunked first entry.
-fn parse_chunk_header(text: &str) -> Option<(usize, &str)> {
+fn parse_chunk_header(text: &str) -> Option<(usize, &'static str, &str)> {
     let rest = text.strip_prefix(CHUNK_HEADER)?;
-    let (count, head) = rest.split_once(':')?;
+    let (count, rest) = rest.split_once(':')?;
     let count: usize = count.parse().ok()?;
-    (1..=MAX_CHUNKS).contains(&count).then_some((count, head))
+    if !(1..=MAX_CHUNKS).contains(&count) {
+        return None;
+    }
+    // `<tag>:<first chunk>`; the first entry of the legacy layout has no tag.
+    if let Some(head) = rest.strip_prefix("a:") {
+        return Some((count, SLOT_A, head));
+    }
+    if let Some(head) = rest.strip_prefix("b:") {
+        return Some((count, SLOT_B, head));
+    }
+    Some((count, "", rest))
 }
 
 fn http_error(reason: String) -> AuthError {
@@ -997,6 +995,7 @@ pub struct SignInAttempt {
     redirect_uri: String,
     authorize_url: String,
     cancel: Arc<AtomicBool>,
+    saved: Arc<Mutex<Option<u64>>>,
 }
 
 impl SignInAttempt {
@@ -1023,6 +1022,7 @@ impl SignInAttempt {
             redirect_uri,
             authorize_url,
             cancel: Arc::new(AtomicBool::new(false)),
+            saved: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -1034,6 +1034,12 @@ impl SignInAttempt {
     /// Setting this flag ends the wait with [`AuthError::Cancelled`].
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    /// The generation this attempt's own save produced, once it saved. Pass it
+    /// to [`TokenVault::discard_sign_in`] after setting the cancel flag.
+    pub fn saved_handle(&self) -> Arc<Mutex<Option<u64>>> {
+        Arc::clone(&self.saved)
     }
 
     /// Waits for the redirect, exchanges the code, stores the tokens and
@@ -1064,10 +1070,11 @@ impl SignInAttempt {
         let tokens = tokens_from_grant(grant, unix_now(), None, account, &self.client_id)?;
         // The cancel flag is read under the vault lock, so a cancellation or
         // sign-out cannot slip in between the check and the write.
-        vault.save_sign_in(
+        vault.save_sign_in_tracked(
             generation,
             &|| !self.cancel.load(Ordering::SeqCst),
             &tokens,
+            &self.saved,
         )?;
         Ok(tokens)
     }
@@ -1345,10 +1352,99 @@ mod tests {
         assert_eq!(vault.load().unwrap(), Some(short));
         assert_eq!(
             store
-                .get(&CredentialRef::from_persisted(format!("{TOKEN_ENTRY}-1")))
+                .get(&CredentialRef::from_persisted(format!("{TOKEN_ENTRY}-a-1")))
                 .unwrap(),
             None
         );
+        vault.clear().unwrap();
+        assert_eq!(vault.load().unwrap(), None);
+    }
+
+    #[test]
+    fn a_failed_chunked_save_keeps_the_old_document_readable() {
+        let store = Arc::new(FakeCredentialStore::new());
+        let vault = TokenVault::new(store.clone());
+        let old = StoredTokens {
+            access_token: "a".repeat(1500),
+            refresh_token: "r".into(),
+            expires_at: 1,
+            account: String::new(),
+            client_id: "cid".into(),
+        };
+        vault.save(&old).unwrap();
+        // A partial write of a new document (chunks without the switched
+        // first entry) does not disturb the stored one.
+        store
+            .set(&TokenVault::chunk_ref(SLOT_B, 1), "garbage")
+            .unwrap();
+        assert_eq!(vault.load().unwrap(), Some(old.clone()));
+        let newer = StoredTokens {
+            access_token: "b".repeat(1500),
+            ..old
+        };
+        vault.save(&newer).unwrap();
+        assert_eq!(vault.load().unwrap(), Some(newer));
+    }
+
+    #[test]
+    fn a_document_over_the_chunk_limit_is_refused_before_writing() {
+        let vault = TokenVault::new(Arc::new(FakeCredentialStore::new()));
+        let small = StoredTokens {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 1,
+            account: String::new(),
+            client_id: "cid".into(),
+        };
+        vault.save(&small).unwrap();
+        let huge = StoredTokens {
+            access_token: "a".repeat(CHUNK_CHARS * MAX_CHUNKS),
+            ..small.clone()
+        };
+        assert!(matches!(vault.save(&huge), Err(AuthError::Store(_))));
+        assert_eq!(vault.load().unwrap(), Some(small));
+    }
+
+    #[test]
+    fn sign_out_sweeps_fragments_left_without_a_first_entry() {
+        let store = Arc::new(FakeCredentialStore::new());
+        let vault = TokenVault::new(store.clone());
+        let fragment = TokenVault::chunk_ref(SLOT_A, 2);
+        store.set(&fragment, "left over").unwrap();
+        vault.clear().unwrap();
+        assert_eq!(store.get(&fragment).unwrap(), None);
+    }
+
+    #[test]
+    fn discarding_a_cancelled_sign_in_removes_only_its_own_tokens() {
+        let vault = TokenVault::new(Arc::new(FakeCredentialStore::new()));
+        let tokens = StoredTokens {
+            access_token: "AT".into(),
+            refresh_token: "RT".into(),
+            expires_at: 1,
+            account: String::new(),
+            client_id: "cid".into(),
+        };
+        let saved = Mutex::new(None);
+        let started = vault.generation();
+        vault
+            .save_sign_in_tracked(started, &|| true, &tokens, &saved)
+            .unwrap();
+        vault.discard_sign_in(&saved).unwrap();
+        assert_eq!(vault.load().unwrap(), None);
+
+        // Another attempt saved after this one: its tokens stay.
+        let first = Mutex::new(None);
+        let started = vault.generation();
+        vault
+            .save_sign_in_tracked(started, &|| true, &tokens, &first)
+            .unwrap();
+        vault.save(&tokens).unwrap();
+        vault.discard_sign_in(&first).unwrap();
+        assert_eq!(vault.load().unwrap(), Some(tokens));
+        // An attempt that saved nothing removes nothing.
+        vault.discard_sign_in(&Mutex::new(None)).unwrap();
+        assert!(vault.load().unwrap().is_some());
     }
 
     #[test]
