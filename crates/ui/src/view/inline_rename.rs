@@ -528,10 +528,14 @@ impl EditorView {
             .map(|(from_base, to_base)| {
                 let open = self.sessions.session_for_path(&from);
                 let names = open.map(|id| self.generated_image_names(id).unwrap_or_default());
-                (from_base, to_base, names)
+                // What the open document last saw on disk; the file is only
+                // rewritten on disk while it still holds exactly that.
+                let open_baseline =
+                    open.and_then(|id| self.sessions.get(id).map(|s| s.file().baseline()));
+                (from_base, to_base, names, open_baseline)
             });
         cx.spawn(async move |view, cx| {
-            let (result, ancestors, renamed_images, image_warning) = cx
+            let (result, ancestors, renamed_images, image_warning, disk_rewrite) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut renamed_images = Vec::new();
@@ -539,8 +543,11 @@ impl EditorView {
                     let mut created = Vec::new();
                     let mut copy_error = None;
                     let mut from_disk = false;
-                    if let Some((from_base, to_base, names)) = image_copy {
+                    let mut disk_rewrite = None;
+                    let mut open_baseline = None;
+                    if let Some((from_base, to_base, names, baseline)) = image_copy {
                         from_disk = names.is_none();
+                        open_baseline = baseline;
                         let names = names.unwrap_or_else(|| {
                             std::fs::read_to_string(&operation_from)
                                 .map(|text| {
@@ -587,18 +594,27 @@ impl EditorView {
                             let _ = std::fs::remove_file(path);
                         }
                         renamed_images.clear();
-                    } else if from_disk && !renamed_images.is_empty() {
-                        // A file nobody has open is pointed at the renamed
-                        // copies on disk; an open one is rewritten in the view.
-                        let plan = rename_plan(std::mem::take(&mut renamed_images));
-                        let rewritten = std::fs::read_to_string(&operation_target)
-                            .ok()
-                            .and_then(|text| hane_editor::Editor::rewrite_text(&text, &*plan))
-                            .map(|text| std::fs::write(&operation_target, text));
-                        if !matches!(rewritten, Some(Ok(()))) {
-                            image_warning = Some(
-                                "移動しましたが、画像の参照を更新できませんでした".to_owned(),
-                            );
+                    } else if !renamed_images.is_empty() {
+                        // The text on disk is pointed at the renamed copies,
+                        // whether or not the file is open. An open document
+                        // keeps its unsaved edits (nothing is saved for it);
+                        // the view follows the rewrite afterwards.
+                        let plan = rename_plan(renamed_images.clone());
+                        match rewrite_moved_file_on_disk(
+                            files.as_ref(),
+                            &operation_target,
+                            &*plan,
+                            open_baseline,
+                        ) {
+                            Ok(saved) => disk_rewrite = saved,
+                            Err(_) => {
+                                image_warning = Some(
+                                    "移動しましたが、画像の参照を更新できませんでした".to_owned(),
+                                );
+                            }
+                        }
+                        if from_disk {
+                            renamed_images.clear();
                         }
                     }
                     // The containing directory's own entry changed with the
@@ -610,7 +626,7 @@ impl EditorView {
                     } else {
                         Vec::new()
                     };
-                    (result, ancestors, renamed_images, image_warning)
+                    (result, ancestors, renamed_images, image_warning, disk_rewrite)
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
@@ -623,6 +639,7 @@ impl EditorView {
                     ancestors,
                     renamed_images,
                     image_warning,
+                    disk_rewrite,
                 };
                 view.finish_inline_rename(attempt, result, cx);
             });
@@ -646,6 +663,7 @@ impl EditorView {
             ancestors,
             renamed_images,
             image_warning,
+            disk_rewrite,
         } = attempt;
         let is_move = operation == InlineRenameOperation::Move;
         if is_move {
@@ -685,9 +703,18 @@ impl EditorView {
                             // The copies took other names; the open document
                             // (history included) follows them.
                             if let Some(session) = self.sessions.get_mut(id) {
-                                session
-                                    .editor_mut()
-                                    .defer_rewrite(rename_plan(renamed_images));
+                                let plan = rename_plan(renamed_images);
+                                match disk_rewrite {
+                                    // The disk already holds the rewrite:
+                                    // the session's baseline follows it and
+                                    // unsaved edits stay unsaved.
+                                    Some(saved) => session.follow_disk_rewrite(
+                                        plan,
+                                        saved.stamp,
+                                        saved.fingerprint,
+                                    ),
+                                    None => session.editor_mut().defer_rewrite(plan),
+                                }
                             }
                             self.refresh_after_save_rewrite(id, cx);
                         }
@@ -812,4 +839,34 @@ impl EditorView {
         cx.notify();
         true
     }
+}
+
+/// Points the moved file's text on disk at the copied images, replacing it
+/// atomically (temporary file, then rename) so a failed write leaves the
+/// moved file as it was instead of partly written. `open_baseline` is set for
+/// a document that is open: the disk is only rewritten while it still holds
+/// what the document last saw, so an outside change is never overwritten.
+/// `Ok(None)` when the text has nothing to rewrite.
+pub(super) fn rewrite_moved_file_on_disk(
+    files: &dyn FileService,
+    path: &Path,
+    plan: &hane_editor::RewritePlan,
+    open_baseline: Option<Option<hane_session::ContentFingerprint>>,
+) -> std::io::Result<Option<hane_session::SavedFile>> {
+    let loaded = files.load(path)?;
+    if let Some(baseline) = open_baseline
+        && (loaded.fingerprint.is_none() || loaded.fingerprint != baseline)
+    {
+        return Err(std::io::Error::other("file changed on disk"));
+    }
+    let text = loaded.document.full_text();
+    let Some(rewritten) = hane_editor::Editor::rewrite_text(&text, plan) else {
+        return Ok(None);
+    };
+    if rewritten == text {
+        return Ok(None);
+    }
+    files
+        .save(path, &hane_document::RopeBuffer::from_text(&rewritten))
+        .map(Some)
 }

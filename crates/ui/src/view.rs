@@ -605,6 +605,9 @@ struct InlineRenameAttempt {
     renamed_images: Vec<(String, String)>,
     /// A problem after the move itself landed (rewriting a file on disk).
     image_warning: Option<String>,
+    /// The moved file as rewritten on disk to point at the copied images; an
+    /// open document's session follows it without saving.
+    disk_rewrite: Option<hane_session::SavedFile>,
 }
 
 /// One document save attempt's outcome-handling context, bundled so
@@ -25081,6 +25084,160 @@ mod tests {
         );
         assert!(src.join("images").join(name).is_file(), "the source is kept");
         view.read_with(cx, |view, _| assert!(!view.sidebar_move_pending));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A move whose copied image had to take another name, because the
+    /// destination already holds a different image under the old one.
+    fn setup_colliding_image_move(label: &str) -> (PathBuf, PathBuf, PathBuf, String) {
+        let root = draft_test_root(label);
+        let (src, dest_dir) = (root.join("Src"), root.join("Dest"));
+        let name = "hane-paste-1-0123abcd.png".to_owned();
+        std::fs::create_dir_all(src.join("images")).unwrap();
+        std::fs::create_dir_all(dest_dir.join("images")).unwrap();
+        std::fs::write(src.join("images").join(&name), b"source-bytes").unwrap();
+        std::fs::write(dest_dir.join("images").join(&name), b"other-bytes").unwrap();
+        let note = src.join("A.md");
+        std::fs::write(&note, format!("![画像](images/{name})\n")).unwrap();
+        (root, note, dest_dir, name)
+    }
+
+    fn assert_no_leftover_temporary_files(directory: &Path) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "leftover temporary file {name}");
+        }
+    }
+
+    #[gpui::test]
+    fn sidebar_move_rewrites_the_references_of_a_closed_file_atomically(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, note, dest_dir, name) = setup_colliding_image_move("sidebar-move-rewrite-closed");
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            let item = sidebar::SidebarDragItem::file_for_test(note.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+        });
+        cx.run_until_parked();
+        let moved = std::fs::read_to_string(dest_dir.join("A.md")).unwrap();
+        assert!(!moved.contains(&format!("images/{name}")));
+        assert!(moved.contains("images/hane-paste-"));
+        assert_no_leftover_temporary_files(&dest_dir);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.status.as_deref(), Some("Moved"));
+        });
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_move_rewrites_the_disk_of_an_open_file_without_saving_edits(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, note, dest_dir, name) = setup_colliding_image_move("sidebar-move-rewrite-open");
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+        view.update(cx, |view, cx| view.open_path(&note, cx));
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            let session = view.sessions.active_mut();
+            session.editor_mut().insert_text("unsaved ").unwrap();
+            assert!(session.is_dirty());
+        });
+
+        view.update(cx, |view, cx| {
+            let item = sidebar::SidebarDragItem::file_for_test(note.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+        });
+        cx.run_until_parked();
+        let on_disk = std::fs::read_to_string(dest_dir.join("A.md")).unwrap();
+        assert!(!on_disk.contains(&format!("images/{name}")));
+        assert!(on_disk.contains("images/hane-paste-"));
+        assert!(!on_disk.contains("unsaved"), "unsaved edits are not saved");
+        view.read_with(cx, |view, _| {
+            let session = view.sessions.active();
+            assert!(session.is_dirty(), "the unsaved edit is still unsaved");
+            assert!(session.editor().document().full_text().starts_with("unsaved "));
+            assert!(!session.editor().document().full_text().contains(&name));
+        });
+        assert_no_leftover_temporary_files(&dest_dir);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn sidebar_move_keeps_a_clean_open_file_clean_after_rewriting_its_disk(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (root, note, dest_dir, name) =
+            setup_colliding_image_move("sidebar-move-rewrite-open-clean");
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+        view.update(cx, |view, cx| view.open_path(&note, cx));
+        cx.run_until_parked();
+
+        view.update(cx, |view, cx| {
+            let item = sidebar::SidebarDragItem::file_for_test(note.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+        });
+        cx.run_until_parked();
+        let on_disk = std::fs::read_to_string(dest_dir.join("A.md")).unwrap();
+        assert!(!on_disk.contains(&name));
+        view.read_with(cx, |view, _| {
+            let session = view.sessions.active();
+            assert!(!session.is_dirty());
+            assert_eq!(session.editor().document().full_text(), on_disk);
+        });
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn moved_file_rewrite_refuses_a_disk_that_changed_behind_an_open_document() {
+        let root = std::env::temp_dir().join(format!(
+            "hane-moved-rewrite-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("A.md");
+        std::fs::write(&path, "![画像](images/hane-paste-1-0123abcd.png)\n").unwrap();
+        let plan = super::image_paste::rename_plan(vec![(
+            "hane-paste-1-0123abcd.png".to_owned(),
+            "hane-paste-2-89ab4567.png".to_owned(),
+        )]);
+
+        // The open document last saw other bytes than the disk holds now.
+        let stale = Some(Some(hane_session::ContentFingerprint::of_bytes(b"old")));
+        let refused = super::inline_rename::rewrite_moved_file_on_disk(
+            &OsFileService,
+            &path,
+            &*plan,
+            stale,
+        );
+        assert!(refused.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "![画像](images/hane-paste-1-0123abcd.png)\n"
+        );
+
+        let current = Some(Some(hane_session::ContentFingerprint::of_bytes(
+            std::fs::read(&path).unwrap().as_slice(),
+        )));
+        let saved = super::inline_rename::rewrite_moved_file_on_disk(
+            &OsFileService,
+            &path,
+            &*plan,
+            current,
+        )
+        .unwrap();
+        assert!(saved.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "![画像](images/hane-paste-2-89ab4567.png)\n"
+        );
+        assert_no_leftover_temporary_files(&root);
 
         std::fs::remove_dir_all(root).unwrap();
     }
