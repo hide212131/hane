@@ -25025,6 +25025,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn sidebar_move_waits_for_a_file_trash_on_the_target(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-move-target-file-trash");
+        let folder = root.join("Src");
+        let note = folder.join("A.md");
+        let dest_dir = root.join("Dest");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(&note, "a").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+
+        view.update(cx, |view, cx| {
+            // The destination name is already gone from disk while its Trash
+            // completion is still pending.
+            for (trashing, item) in [
+                (
+                    dest_dir.join("A.md"),
+                    sidebar::SidebarDragItem::file_for_test(note.clone()),
+                ),
+                (
+                    dest_dir.join("Src").join("X.md"),
+                    sidebar::SidebarDragItem::folder_for_test(folder.clone()),
+                ),
+            ] {
+                view.file_trash_in_flight.insert(trashing);
+                view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+                assert!(!view.sidebar_move_pending);
+                assert_eq!(
+                    view.status.as_deref(),
+                    Some("Move deferred while another operation is in progress")
+                );
+                view.file_trash_in_flight.clear();
+            }
+        });
+        assert!(note.exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
     fn sidebar_move_follows_the_pending_external_file_open(cx: &mut gpui::TestAppContext) {
         let root = draft_test_root("sidebar-move-external-open-follow");
         let folder = root.join("Src");

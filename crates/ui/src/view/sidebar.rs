@@ -2528,6 +2528,12 @@ impl EditorView {
                 InlineRenameKind::File => trashing == &from,
                 InlineRenameKind::Folder => trashing.starts_with(&from),
             })
+            // A Trash move still running on the target (or inside it) would
+            // later delete the tree row and pin of the moved item.
+            || self
+                .file_trash_in_flight
+                .iter()
+                .any(|trashing| trashing.starts_with(&target))
             // A running or queued write (a Save As to a not-yet-created file
             // included) to the destination path would land on the moved item.
             || self
