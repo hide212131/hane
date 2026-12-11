@@ -977,7 +977,13 @@ pub(crate) fn open_editor(cx: &mut App, launch: EditorLaunch) {
                     view.attach_app_update(update_controller.clone());
                     view.start_app_update_observer(cx);
                     view.attach_network_applier(Some(network_applier.clone()));
-                    view.attach_graph_http(Some(graph_http.clone()));
+                    // The validation build shares no credential service with
+                    // the standard Hane, so it carries no Graph sign-in.
+                    view.attach_graph_http(if cfg!(feature = "validation-feed") {
+                        None
+                    } else {
+                        Some(graph_http.clone())
+                    });
                     #[cfg(target_os = "macos")]
                     view.attach_external_open_inbox(Some(finder_requests.clone()));
                     #[cfg(target_os = "windows")]

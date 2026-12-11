@@ -1,14 +1,15 @@
 //! Share links through Microsoft Graph (Issue #815, phase 2 step 2): the
 //! direct URL of phase 1 is resolved to a drive item (the shares token first,
-//! the drive and relative path as a fallback) and `createLink` issues the
-//! link.
+//! the signed-in personal drive as a fallback for `d.docs.live.net` URLs whose
+//! CID matches it) and `createLink` issues the link. A link whose scope is not
+//! the requested one is never reported as a success.
 //!
 //! A failed resolution is reported; it never falls back to the direct URL.
 //! Nothing here puts a token or a response body into an error text.
 
 use crate::onedrive_graph::{
     AuthError, GraphHttp, GraphHttpReply, ShareScope, TokenVault, base64url_encode,
-    percent_decode, sanitize_error_code, valid_access_token,
+    percent_decode_path, sanitize_error_code, valid_access_token,
 };
 use crate::onedrive_link::percent_encode;
 
@@ -29,6 +30,13 @@ pub(crate) enum ShareError {
     Unresolved { shares: String, fallback: String },
     /// `createLink` was refused.
     CreateLink(String),
+    /// Graph answered with a link of another scope than the requested one.
+    ScopeMismatch {
+        requested: ShareScope,
+        actual: String,
+    },
+    /// A personal OneDrive cannot issue an organization link.
+    OrganizationUnavailable,
     BadResponse,
     Http(String),
 }
@@ -42,6 +50,14 @@ impl std::fmt::Display for ShareError {
                 "OneDrive/SharePoint 上のアイテムを特定できませんでした (shares: {shares} / 予備: {fallback})"
             ),
             Self::CreateLink(reason) => write!(f, "共有リンクを発行できませんでした ({reason})"),
+            Self::ScopeMismatch { requested, actual } => write!(
+                f,
+                "設定の公開範囲 ({}) と異なる範囲 ({actual}) の既存リンクが返ったため、コピーしませんでした",
+                requested.as_str()
+            ),
+            Self::OrganizationUnavailable => f.write_str(
+                "個人用 OneDrive では「組織内」のリンクを発行できません。設定の公開範囲を「リンクを知っている全員」にしてください",
+            ),
             Self::BadResponse => f.write_str("共有リンクの応答を解釈できませんでした"),
             Self::Http(reason) => write!(f, "通信に失敗しました: {reason}"),
         }
@@ -106,85 +122,68 @@ fn path_suffix(segments: &[String]) -> String {
     }
 }
 
-/// How the fallback finds the item from a known direct URL form.
+/// How the fallback finds the item when the shares token fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FallbackPlan {
-    /// `d.docs.live.net/<CID>/...`: the signed-in user's own drive.
-    Personal { item_url: String },
-    /// A SharePoint DavUrl: the site, then the library, then the path.
-    SharePoint {
-        host: String,
-        site_path: Vec<String>,
-        library: String,
-        rest: Vec<String>,
-    },
+    /// `d.docs.live.net/<CID>/...`: the signed-in user's own drive, which must
+    /// be the drive of that CID.
+    Personal { cid: String, item_url: String },
+    /// A SharePoint URL. Finding its site and library needs
+    /// `Sites.Read.All`, which Hane does not request, so there is no fallback.
+    SharePointUnavailable,
+    /// Any other URL.
+    Unsupported,
 }
 
-/// The fallback for the two known URL forms; `None` for any other URL.
-pub(crate) fn plan_fallback(direct_url: &str) -> Option<FallbackPlan> {
+/// The fallback for a direct URL.
+pub(crate) fn plan_fallback(direct_url: &str) -> FallbackPlan {
     let url = direct_url.trim();
-    let rest = url
+    let Some(rest) = url
         .get(..8)
         .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
-        .map(|_| &url[8..])?;
+        .map(|_| &url[8..])
+    else {
+        return FallbackPlan::Unsupported;
+    };
     let rest = rest.split(['?', '#']).next().unwrap_or("");
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = host.to_ascii_lowercase();
+    // Only `%XX` is decoded: a `+` in a path is a plus, not a space.
     let segments: Vec<String> = path
         .split('/')
         .filter(|segment| !segment.is_empty())
-        .map(percent_decode)
+        .map(percent_decode_path)
         .collect();
     if segments.iter().any(|segment| segment == ".." || segment == ".") {
-        return None;
+        return FallbackPlan::Unsupported;
     }
     if host == "d.docs.live.net" {
-        let (_cid, relative) = segments.split_first()?;
-        return Some(FallbackPlan::Personal {
-            item_url: format!("{GRAPH_ROOT}/me/drive/root{}", path_suffix(relative)),
-        });
+        return match segments.split_first() {
+            Some((cid, relative)) => FallbackPlan::Personal {
+                cid: cid.clone(),
+                item_url: format!("{GRAPH_ROOT}/me/drive/root{}", path_suffix(relative)),
+            },
+            None => FallbackPlan::Unsupported,
+        };
     }
     if host.ends_with(".sharepoint.com") {
-        let first = segments.first()?;
-        let managed = ["sites", "teams", "personal"]
-            .iter()
-            .any(|prefix| first.eq_ignore_ascii_case(prefix));
-        let site_length = if managed { 2 } else { 0 };
-        if segments.len() < site_length + 1 {
-            return None;
-        }
-        return Some(FallbackPlan::SharePoint {
-            host,
-            site_path: segments[..site_length].to_vec(),
-            library: segments[site_length].clone(),
-            rest: segments[site_length + 1..].to_vec(),
-        });
+        return FallbackPlan::SharePointUnavailable;
     }
-    None
+    FallbackPlan::Unsupported
 }
 
-fn comparable_url(url: &str) -> String {
-    percent_decode(url).trim_end_matches('/').to_lowercase()
+/// Whether the direct URL is of a personal OneDrive, which has no
+/// organization-scoped links.
+fn is_personal_url(direct_url: &str) -> bool {
+    matches!(plan_fallback(direct_url), FallbackPlan::Personal { .. })
 }
 
-/// The ID of the drive whose web URL is `library_url`, from a `drives` list.
-pub(crate) fn find_library_drive(body: &str, library_url: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let wanted = comparable_url(library_url);
-    value
-        .get("value")?
-        .as_array()?
-        .iter()
-        .find(|drive| {
-            drive
-                .get("webUrl")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|web_url| comparable_url(web_url) == wanted)
-        })?
-        .get("id")?
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+/// Whether `drive_id` is the personal drive of `cid` (both are hex numbers;
+/// case and leading zeros do not matter).
+fn drive_matches_cid(drive_id: &str, cid: &str) -> bool {
+    let normalize = |text: &str| text.trim().trim_start_matches('0').to_ascii_lowercase();
+    let cid = normalize(cid);
+    !cid.is_empty() && normalize(drive_id) == cid
 }
 
 fn get_ok(http: &dyn GraphHttp, token: &str, url: &str) -> Result<String, String> {
@@ -209,48 +208,20 @@ fn resolve_with_plan(
     plan: &FallbackPlan,
 ) -> Result<DriveItemRef, String> {
     match plan {
-        FallbackPlan::Personal { item_url } => get_item(http, token, item_url),
-        FallbackPlan::SharePoint {
-            host,
-            site_path,
-            library,
-            rest,
-        } => {
-            let site_url = if site_path.is_empty() {
-                format!("{GRAPH_ROOT}/sites/{host}")
+        FallbackPlan::Personal { cid, item_url } => {
+            let item = get_item(http, token, item_url)?;
+            // `/me/drive` is whoever is signed in now; the URL names a CID.
+            if drive_matches_cid(&item.drive_id, cid) {
+                Ok(item)
             } else {
-                let site_path = site_path
-                    .iter()
-                    .map(|segment| percent_encode(segment))
-                    .collect::<Vec<_>>()
-                    .join("/");
-                format!("{GRAPH_ROOT}/sites/{host}:/{site_path}")
-            };
-            let site_body = get_ok(http, token, &site_url)?;
-            let site_id = serde_json::from_str::<serde_json::Value>(&site_body)
-                .ok()
-                .and_then(|value| value.get("id")?.as_str().map(str::to_owned))
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| "サイトの応答を解釈できません".to_owned())?;
-            let drives_url = format!(
-                "{GRAPH_ROOT}/sites/{}/drives?$select=id,webUrl",
-                id_segment(&site_id)
-            );
-            let drives_body = get_ok(http, token, &drives_url)?;
-            let mut library_url = format!("https://{host}");
-            for segment in site_path.iter().chain(std::iter::once(library)) {
-                library_url.push('/');
-                library_url.push_str(&percent_encode(segment));
+                Err("URL のアカウントとサインイン中のアカウントのドライブが一致しません".to_owned())
             }
-            let drive_id = find_library_drive(&drives_body, &library_url)
-                .ok_or_else(|| "ドキュメントライブラリを特定できません".to_owned())?;
-            let item_url = format!(
-                "{GRAPH_ROOT}/drives/{}/root{}",
-                id_segment(&drive_id),
-                path_suffix(rest)
-            );
-            get_item(http, token, &item_url)
         }
+        FallbackPlan::SharePointUnavailable => Err(
+            "SharePoint の予備解決には Sites.Read.All が必要で、Hane は要求しないため使えません"
+                .to_owned(),
+        ),
+        FallbackPlan::Unsupported => Err("この URL 形式は予備の解決に対応していません".to_owned()),
     }
 }
 
@@ -265,12 +236,7 @@ pub(crate) fn resolve_item(
         Ok(item) => return Ok(item),
         Err(reason) => reason,
     };
-    let Some(plan) = plan_fallback(direct_url) else {
-        return Err(ShareError::Unresolved {
-            shares,
-            fallback: "この URL 形式は予備の解決に対応していません".to_owned(),
-        });
-    };
+    let plan = plan_fallback(direct_url);
     resolve_with_plan(http, token, &plan).map_err(|fallback| ShareError::Unresolved {
         shares,
         fallback,
@@ -294,8 +260,15 @@ pub(crate) fn create_link_body(scope: ShareScope) -> String {
     serde_json::json!({ "type": "view", "scope": scope.as_str() }).to_string()
 }
 
-/// The link of a `createLink` answer (`link.webUrl`).
-pub(crate) fn parse_create_link_response(status: u16, body: &str) -> Result<String, ShareError> {
+/// The link of a `createLink` answer (`link.webUrl`). Graph returns an
+/// existing link of the same type, whatever its scope, so the answer's scope
+/// must be the requested one; otherwise the link would be wider (or narrower)
+/// than the setting says.
+pub(crate) fn parse_create_link_response(
+    status: u16,
+    body: &str,
+    requested: ShareScope,
+) -> Result<String, ShareError> {
     if !(200..300).contains(&status) {
         let code = serde_json::from_str::<serde_json::Value>(body)
             .ok()
@@ -313,9 +286,18 @@ pub(crate) fn parse_create_link_response(status: u16, body: &str) -> Result<Stri
     }
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|_| ShareError::BadResponse)?;
-    value
-        .get("link")
-        .and_then(|link| link.get("webUrl"))
+    let link = value.get("link");
+    let actual = link
+        .and_then(|link| link.get("scope"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ShareError::BadResponse)?;
+    if actual != requested.as_str() {
+        return Err(ShareError::ScopeMismatch {
+            requested,
+            actual: sanitize_error_code(actual),
+        });
+    }
+    link.and_then(|link| link.get("webUrl"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|url| url.to_ascii_lowercase().starts_with("https://"))
@@ -335,10 +317,13 @@ pub(crate) fn create_share_link(
 ) -> Result<String, ShareError> {
     let token = valid_access_token(http, vault, client_id, now)?;
     let item = resolve_item(http, &token, direct_url)?;
+    if scope == ShareScope::Organization && is_personal_url(direct_url) {
+        return Err(ShareError::OrganizationUnavailable);
+    }
     let reply = http
         .post_json(&create_link_url(&item), &token, &create_link_body(scope))
         .map_err(ShareError::Http)?;
-    parse_create_link_response(reply.status, &reply.body)
+    parse_create_link_response(reply.status, &reply.body, scope)
 }
 
 #[cfg(test)]
@@ -420,68 +405,69 @@ mod tests {
     fn personal_urls_resolve_through_the_signed_in_drive() {
         assert_eq!(
             plan_fallback("https://d.docs.live.net/ABC123/%E6%97%A5%E6%9C%AC/a%20b.md"),
-            Some(FallbackPlan::Personal {
+            FallbackPlan::Personal {
+                cid: "ABC123".to_owned(),
                 item_url: format!(
                     "{GRAPH_ROOT}/me/drive/root:/%E6%97%A5%E6%9C%AC/a%20b.md:"
                 )
-            })
+            }
         );
         assert_eq!(
             plan_fallback("https://d.docs.live.net/ABC123"),
-            Some(FallbackPlan::Personal {
+            FallbackPlan::Personal {
+                cid: "ABC123".to_owned(),
                 item_url: format!("{GRAPH_ROOT}/me/drive/root")
-            })
+            }
         );
-        assert_eq!(plan_fallback("https://d.docs.live.net/"), None);
+        assert_eq!(
+            plan_fallback("https://d.docs.live.net/"),
+            FallbackPlan::Unsupported
+        );
     }
 
     #[test]
-    fn sharepoint_urls_split_into_site_library_and_path() {
+    fn a_plus_in_a_url_path_stays_a_plus() {
         assert_eq!(
-            plan_fallback("https://contoso.sharepoint.com/sites/team/Shared%20Documents/メモ/a.md"),
-            Some(FallbackPlan::SharePoint {
-                host: "contoso.sharepoint.com".to_owned(),
-                site_path: vec!["sites".to_owned(), "team".to_owned()],
-                library: "Shared Documents".to_owned(),
-                rest: vec!["メモ".to_owned(), "a.md".to_owned()],
-            })
+            plan_fallback("https://d.docs.live.net/ABC/Work+Notes/a.md"),
+            FallbackPlan::Personal {
+                cid: "ABC".to_owned(),
+                item_url: format!("{GRAPH_ROOT}/me/drive/root:/Work%2BNotes/a.md:")
+            }
         );
+    }
+
+    #[test]
+    fn sharepoint_urls_have_no_fallback_without_sites_read_all() {
         assert_eq!(
-            plan_fallback("https://contoso.sharepoint.com/Docs/a.md"),
-            Some(FallbackPlan::SharePoint {
-                host: "contoso.sharepoint.com".to_owned(),
-                site_path: Vec::new(),
-                library: "Docs".to_owned(),
-                rest: vec!["a.md".to_owned()],
-            })
+            plan_fallback("https://contoso.sharepoint.com/sites/team/Shared%20Documents/a.md"),
+            FallbackPlan::SharePointUnavailable
         );
-        assert_eq!(plan_fallback("https://contoso.sharepoint.com/sites/team"), None);
     }
 
     #[test]
     fn unknown_url_forms_have_no_fallback() {
-        assert_eq!(plan_fallback("https://example.com/lib/a.md"), None);
-        assert_eq!(plan_fallback("http://d.docs.live.net/A/b.md"), None);
-        assert_eq!(plan_fallback("ftp://x"), None);
-        assert_eq!(plan_fallback("https://d.docs.live.net/A/../b.md"), None);
+        assert_eq!(
+            plan_fallback("https://example.com/lib/a.md"),
+            FallbackPlan::Unsupported
+        );
+        assert_eq!(
+            plan_fallback("http://d.docs.live.net/A/b.md"),
+            FallbackPlan::Unsupported
+        );
+        assert_eq!(plan_fallback("ftp://x"), FallbackPlan::Unsupported);
+        assert_eq!(
+            plan_fallback("https://d.docs.live.net/A/../b.md"),
+            FallbackPlan::Unsupported
+        );
     }
 
     #[test]
-    fn the_library_drive_is_matched_by_its_web_url() {
-        let drives = r#"{"value":[
-            {"id":"d1","webUrl":"https://contoso.sharepoint.com/sites/team/Lists"},
-            {"id":"d2","webUrl":"https://contoso.sharepoint.com/sites/team/Shared%20Documents"}]}"#;
-        assert_eq!(
-            find_library_drive(
-                drives,
-                "https://contoso.sharepoint.com/sites/team/Shared%20Documents"
-            ),
-            Some("d2".to_owned())
-        );
-        assert_eq!(
-            find_library_drive(drives, "https://contoso.sharepoint.com/sites/team/Other"),
-            None
-        );
+    fn a_drive_matches_a_cid_by_its_hex_value() {
+        assert!(drive_matches_cid("abc123", "ABC123"));
+        assert!(drive_matches_cid("00abc123", "ABC123"));
+        assert!(!drive_matches_cid("abc124", "ABC123"));
+        assert!(!drive_matches_cid("b!DRIVE", "ABC123"));
+        assert!(!drive_matches_cid("abc", ""));
     }
 
     #[test]
@@ -501,34 +487,37 @@ mod tests {
         let mut http = FakeGraph::default();
         http.answers.insert(
             format!("{GRAPH_ROOT}/me/drive/root:/a.md:"),
-            reply(200, ITEM),
+            reply(200, r#"{"id":"ITEM1","parentReference":{"driveId":"abc"}}"#),
         );
         let item = resolve_item(&http, "AT", url).unwrap();
-        assert_eq!(item.drive_id, "b!DRIVE");
+        assert_eq!(item.drive_id, "abc");
         assert_eq!(http.gets.lock().unwrap().len(), 2);
     }
 
     #[test]
-    fn a_failed_shares_lookup_falls_back_to_the_sharepoint_library() {
-        let url = "https://contoso.sharepoint.com/sites/team/Docs/a.md";
+    fn the_personal_fallback_refuses_another_accounts_drive() {
+        let url = "https://d.docs.live.net/ABC/a.md";
         let mut http = FakeGraph::default();
         http.answers.insert(
-            format!("{GRAPH_ROOT}/sites/contoso.sharepoint.com:/sites/team"),
-            reply(200, r#"{"id":"contoso.sharepoint.com,g1,g2"}"#),
-        );
-        http.answers.insert(
-            format!("{GRAPH_ROOT}/sites/contoso.sharepoint.com,g1,g2/drives?$select=id,webUrl"),
-            reply(
-                200,
-                r#"{"value":[{"id":"b!LIB","webUrl":"https://contoso.sharepoint.com/sites/team/Docs"}]}"#,
-            ),
-        );
-        http.answers.insert(
-            format!("{GRAPH_ROOT}/drives/b%21LIB/root:/a.md:"),
+            format!("{GRAPH_ROOT}/me/drive/root:/a.md:"),
             reply(200, ITEM),
         );
-        let item = resolve_item(&http, "AT", url).unwrap();
-        assert_eq!(item.item_id, "ITEM1");
+        let error = resolve_item(&http, "AT", url).unwrap_err();
+        assert!(matches!(error, ShareError::Unresolved { .. }));
+        assert!(error.to_string().contains("一致しません"));
+    }
+
+    #[test]
+    fn a_sharepoint_url_whose_shares_lookup_failed_says_the_fallback_is_unavailable() {
+        let http = FakeGraph::default();
+        let error = resolve_item(
+            &http,
+            "AT",
+            "https://contoso.sharepoint.com/sites/team/Docs/a.md",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Sites.Read.All"));
+        assert_eq!(http.gets.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -570,25 +559,79 @@ mod tests {
 
     #[test]
     fn the_create_link_answer_yields_the_web_url() {
+        let organization = ShareScope::Organization;
         assert_eq!(
             parse_create_link_response(
                 201,
-                r#"{"id":"P","link":{"type":"view","scope":"organization","webUrl":"https://contoso-my.sharepoint.com/:t:/g/x"}}"#
+                r#"{"id":"P","link":{"type":"view","scope":"organization","webUrl":"https://contoso-my.sharepoint.com/:t:/g/x"}}"#,
+                organization,
             ),
             Ok("https://contoso-my.sharepoint.com/:t:/g/x".to_owned())
         );
         assert_eq!(
-            parse_create_link_response(200, r#"{"link":{}}"#),
+            parse_create_link_response(200, r#"{"link":{"scope":"organization"}}"#, organization),
             Err(ShareError::BadResponse)
         );
         assert_eq!(
-            parse_create_link_response(200, r#"{"link":{"webUrl":"javascript:x"}}"#),
+            parse_create_link_response(
+                200,
+                r#"{"link":{"scope":"organization","webUrl":"javascript:x"}}"#,
+                organization,
+            ),
             Err(ShareError::BadResponse)
         );
         assert_eq!(
-            parse_create_link_response(200, "nope"),
+            parse_create_link_response(200, "nope", organization),
             Err(ShareError::BadResponse)
         );
+    }
+
+    #[test]
+    fn an_existing_link_of_another_scope_is_not_a_success() {
+        let anonymous_answer =
+            r#"{"link":{"scope":"anonymous","webUrl":"https://1drv.ms/t/s!open"}}"#;
+        let error = parse_create_link_response(200, anonymous_answer, ShareScope::Organization)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ShareError::ScopeMismatch {
+                requested: ShareScope::Organization,
+                actual: "anonymous".to_owned(),
+            }
+        );
+        assert!(!error.to_string().contains("1drv.ms"));
+        // A missing scope cannot be checked either.
+        assert_eq!(
+            parse_create_link_response(
+                200,
+                r#"{"link":{"webUrl":"https://1drv.ms/t/s!x"}}"#,
+                ShareScope::Organization,
+            ),
+            Err(ShareError::BadResponse)
+        );
+        assert!(
+            parse_create_link_response(200, anonymous_answer, ShareScope::Anonymous).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_personal_drive_gets_no_organization_link_request() {
+        let url = "https://d.docs.live.net/ABC/a.md";
+        let mut http = FakeGraph::default();
+        http.answers.insert(
+            shares_item_url(url),
+            reply(200, r#"{"id":"I","parentReference":{"driveId":"abc"}}"#),
+        );
+        let result = create_share_link(
+            &http,
+            &signed_in_vault(),
+            "cid",
+            url,
+            ShareScope::Organization,
+            10,
+        );
+        assert_eq!(result, Err(ShareError::OrganizationUnavailable));
+        assert!(http.posts.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -596,6 +639,7 @@ mod tests {
         let error = parse_create_link_response(
             403,
             r#"{"error":{"code":"accessDenied","message":"secret detail"}}"#,
+            ShareScope::Organization,
         )
         .unwrap_err();
         assert_eq!(
@@ -604,7 +648,7 @@ mod tests {
         );
         assert!(!error.to_string().contains("secret"));
         assert_eq!(
-            parse_create_link_response(500, "<html>"),
+            parse_create_link_response(500, "<html>", ShareScope::Organization),
             Err(ShareError::CreateLink("HTTP 500".to_owned()))
         );
     }
@@ -617,6 +661,7 @@ mod tests {
                 refresh_token: "RT".to_owned(),
                 expires_at: 1_000_000,
                 account: "A".to_owned(),
+                client_id: "cid".to_owned(),
             })
             .unwrap();
         vault
@@ -630,7 +675,7 @@ mod tests {
             .insert(shares_item_url(url), reply(200, ITEM));
         http.post_answer = Some(reply(
             201,
-            r#"{"link":{"webUrl":"https://1drv.ms/t/s!abc"}}"#,
+            r#"{"link":{"scope":"anonymous","webUrl":"https://1drv.ms/t/s!abc"}}"#,
         ));
         let link = create_share_link(
             &http,

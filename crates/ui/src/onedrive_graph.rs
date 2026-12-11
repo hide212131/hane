@@ -8,7 +8,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,8 @@ pub const BUNDLED_CLIENT_ID: &str = "";
 
 pub const AUTHORIZE_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
 pub const TOKEN_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
-/// `Sites.ReadWrite.All` is deliberately not requested.
+/// `Sites.ReadWrite.All` and `Sites.Read.All` are deliberately not requested
+/// (the latter needs administrator consent in most tenants).
 pub const SCOPES: &str = "Files.ReadWrite offline_access";
 const ACCOUNT_URL: &str = "https://graph.microsoft.com/v1.0/me/drive?$select=owner";
 /// The credential store namespace of the Graph tokens.
@@ -128,6 +129,10 @@ pub enum AuthError {
     Token(String),
     BadResponse,
     Store(String),
+    /// The stored sign-in belongs to another client ID.
+    ClientIdChanged,
+    /// The operating system's random source failed.
+    Random,
 }
 
 impl std::fmt::Display for AuthError {
@@ -151,6 +156,10 @@ impl std::fmt::Display for AuthError {
             Self::Store(reason) => {
                 write!(f, "資格情報ストアを利用できませんでした: {reason}")
             }
+            Self::ClientIdChanged => f.write_str(
+                "サインイン後にクライアント ID が変わりました。サインインし直してください",
+            ),
+            Self::Random => f.write_str("乱数を生成できませんでした"),
         }
     }
 }
@@ -280,32 +289,19 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     digest
 }
 
-/// `n` unpredictable bytes. The seed of `RandomState` comes from the
-/// operating system's random source and differs per call; it is mixed with the
-/// clock and the process ID.
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    use std::hash::{BuildHasher, Hasher};
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let mut out = Vec::with_capacity(n + 8);
-    let mut counter = 0u64;
-    while out.len() < n {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(counter);
-        hasher.write_u128(nanos);
-        hasher.write_u32(std::process::id());
-        out.extend_from_slice(&hasher.finish().to_le_bytes());
-        counter += 1;
-    }
-    out.truncate(n);
-    out
+/// `n` bytes from the operating system's cryptographic random source.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>, AuthError> {
+    use ring::rand::SecureRandom;
+    let mut out = vec![0u8; n];
+    ring::rand::SystemRandom::new()
+        .fill(&mut out)
+        .map_err(|_| AuthError::Random)?;
+    Ok(out)
 }
 
 /// A random PKCE code verifier (43 characters of base64url).
-pub fn generate_verifier() -> String {
-    base64url_encode(&random_bytes(32))
+pub fn generate_verifier() -> Result<String, AuthError> {
+    Ok(base64url_encode(&random_bytes(32)?))
 }
 
 /// The S256 code challenge of `verifier` (RFC 7636 section 4.2).
@@ -351,7 +347,17 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+/// Form / query decoding: `%XX` and `+` as a space.
 pub(crate) fn percent_decode(text: &str) -> String {
+    decode_percent(text, true)
+}
+
+/// URL path decoding: only `%XX`; a `+` is a literal plus.
+pub(crate) fn percent_decode_path(text: &str) -> String {
+    decode_percent(text, false)
+}
+
+fn decode_percent(text: &str, plus_is_space: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -367,7 +373,11 @@ pub(crate) fn percent_decode(text: &str) -> String {
             index += 3;
             continue;
         }
-        out.push(if byte == b'+' { b' ' } else { byte });
+        out.push(if plus_is_space && byte == b'+' {
+            b' '
+        } else {
+            byte
+        });
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -450,7 +460,9 @@ fn handle_connection(mut stream: TcpStream, expected_state: &str) -> Redirect {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut buffer = [0u8; 8192];
     let mut length = 0;
-    while length < buffer.len() {
+    // The read timeout bounds one read; this bounds a peer that trickles.
+    let started = Instant::now();
+    while length < buffer.len() && started.elapsed() < Duration::from_secs(3) {
         match stream.read(&mut buffer[length..]) {
             Ok(0) | Err(_) => break,
             Ok(read) => {
@@ -480,7 +492,9 @@ fn handle_connection(mut stream: TcpStream, expected_state: &str) -> Redirect {
 }
 
 /// A listener on `127.0.0.1` with an ephemeral port that takes the redirect
-/// once.
+/// once. The redirect URI names `localhost`, which is what an Entra "Mobile and
+/// desktop" registration of `http://localhost` matches (the port is ignored
+/// for loopback redirects).
 pub struct LoopbackListener {
     listener: TcpListener,
     port: u16,
@@ -494,7 +508,7 @@ impl LoopbackListener {
     }
 
     pub fn redirect_uri(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://localhost:{}", self.port)
     }
 
     /// Waits for the redirect and returns the authorization code. Requests
@@ -598,6 +612,9 @@ pub struct StoredTokens {
     pub expires_at: u64,
     /// The account's display name; empty when it could not be read.
     pub account: String,
+    /// The client ID the tokens were issued to. A refresh token only works for
+    /// that client, and tokens of another client are never used.
+    pub client_id: String,
 }
 
 impl std::fmt::Debug for StoredTokens {
@@ -616,6 +633,7 @@ impl StoredTokens {
             "refresh_token": self.refresh_token,
             "expires_at": self.expires_at,
             "account": self.account,
+            "client_id": self.client_id,
         })
         .to_string()
     }
@@ -628,6 +646,11 @@ impl StoredTokens {
             expires_at: value.get("expires_at")?.as_u64()?,
             account: value
                 .get("account")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            client_id: value
+                .get("client_id")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
@@ -655,6 +678,7 @@ pub fn tokens_from_grant(
     now: u64,
     previous_refresh: Option<&str>,
     account: String,
+    client_id: &str,
 ) -> Result<StoredTokens, AuthError> {
     let refresh_token = grant
         .refresh_token
@@ -665,6 +689,7 @@ pub fn tokens_from_grant(
         refresh_token,
         expires_at: now.saturating_add(grant.expires_in),
         account,
+        client_id: client_id.to_owned(),
     })
 }
 
@@ -675,12 +700,28 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Characters of the token document per credential entry. The Windows
+/// credential store keeps at most 2,560 bytes (1,280 UTF-16 units) per value,
+/// and the document (two JWT-sized tokens) can exceed it.
+const CHUNK_CHARS: usize = 500;
+/// The first entry reads `hane-chunks:<count>:<first chunk>`; an entry without
+/// the prefix is a whole document.
+const CHUNK_HEADER: &str = "hane-chunks:";
+/// More chunks than any real document needs; a larger count is corrupt.
+const MAX_CHUNKS: usize = 64;
+
 /// The Graph tokens in the OS credential store, under their own service name.
 /// There is no plaintext fallback.
+///
+/// Every clone shares one lock and one generation. The generation changes
+/// whenever the signed-in identity is replaced or removed (a sign-in, a
+/// sign-out); a token refresh or a sign-in that began under an older
+/// generation is refused instead of resurrecting what was removed.
 #[derive(Clone)]
 pub struct TokenVault {
     store: Arc<dyn CredentialStore>,
     entry: CredentialRef,
+    state: Arc<Mutex<u64>>,
 }
 
 impl TokenVault {
@@ -688,6 +729,7 @@ impl TokenVault {
         Self {
             store,
             entry: CredentialRef::from_persisted(TOKEN_ENTRY),
+            state: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -696,27 +738,163 @@ impl TokenVault {
         Self::new(Arc::new(hane_ai::OsCredentialStore::new(TOKEN_SERVICE)))
     }
 
-    pub fn save(&self, tokens: &StoredTokens) -> Result<(), AuthError> {
+    fn lock(&self) -> MutexGuard<'_, u64> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn chunk_ref(index: usize) -> CredentialRef {
+        CredentialRef::from_persisted(format!("{TOKEN_ENTRY}-{index}"))
+    }
+
+    fn store_error(error: impl std::fmt::Display) -> AuthError {
+        AuthError::Store(error.to_string())
+    }
+
+    /// The number of entries a stored document occupies (1 for a legacy whole
+    /// document, 0 for none). Unreadable entries count as 0.
+    fn stored_chunk_count(&self) -> usize {
+        match self.store.get(&self.entry) {
+            Ok(Some(text)) => match parse_chunk_header(&text) {
+                Some((count, _)) => count,
+                None => 1,
+            },
+            _ => 0,
+        }
+    }
+
+    fn write_locked(&self, tokens: &StoredTokens) -> Result<(), AuthError> {
+        let json = tokens.to_json();
+        let chars: Vec<char> = json.chars().collect();
+        let chunks: Vec<String> = chars
+            .chunks(CHUNK_CHARS)
+            .map(|chunk| chunk.iter().collect())
+            .collect();
+        let previous = self.stored_chunk_count();
+        for (index, chunk) in chunks.iter().enumerate().skip(1) {
+            self.store
+                .set(&Self::chunk_ref(index), chunk)
+                .map_err(Self::store_error)?;
+        }
+        // The first entry goes last, so a failure part-way leaves the old
+        // document readable.
+        let first = format!("{CHUNK_HEADER}{}:{}", chunks.len(), chunks[0]);
         self.store
-            .set(&self.entry, &tokens.to_json())
-            .map_err(|error| AuthError::Store(error.to_string()))
+            .set(&self.entry, &first)
+            .map_err(Self::store_error)?;
+        for index in chunks.len()..previous {
+            let _ = self.store.delete(&Self::chunk_ref(index));
+        }
+        Ok(())
+    }
+
+    fn load_locked(&self) -> Result<Option<StoredTokens>, AuthError> {
+        let Some(first) = self.store.get(&self.entry).map_err(Self::store_error)? else {
+            return Ok(None);
+        };
+        let Some((count, head)) = parse_chunk_header(&first) else {
+            return Ok(StoredTokens::from_json(&first));
+        };
+        let mut json = head.to_owned();
+        for index in 1..count {
+            match self
+                .store
+                .get(&Self::chunk_ref(index))
+                .map_err(Self::store_error)?
+            {
+                Some(chunk) => json.push_str(&chunk),
+                None => return Ok(None),
+            }
+        }
+        Ok(StoredTokens::from_json(&json))
+    }
+
+    fn clear_locked(&self) -> Result<(), AuthError> {
+        let count = self.stored_chunk_count();
+        let mut result = self
+            .store
+            .delete(&self.entry)
+            .map_err(Self::store_error);
+        for index in 1..count {
+            if let Err(error) = self.store.delete(&Self::chunk_ref(index))
+                && result.is_ok()
+            {
+                result = Err(Self::store_error(error));
+            }
+        }
+        result
+    }
+
+    /// The generation now; a sign-in remembers it before it waits.
+    pub fn generation(&self) -> u64 {
+        *self.lock()
+    }
+
+    /// Stores tokens as a new identity (an unconditional sign-in write).
+    pub fn save(&self, tokens: &StoredTokens) -> Result<(), AuthError> {
+        let mut generation = self.lock();
+        self.write_locked(tokens)?;
+        *generation = generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Stores the tokens of a sign-in that began under `generation`. Refused
+    /// when the vault changed since or `wanted` (checked under the lock) says
+    /// the attempt was withdrawn.
+    pub fn save_sign_in(
+        &self,
+        generation: u64,
+        wanted: &dyn Fn() -> bool,
+        tokens: &StoredTokens,
+    ) -> Result<(), AuthError> {
+        let mut current = self.lock();
+        if *current != generation || !wanted() {
+            return Err(AuthError::Cancelled);
+        }
+        self.write_locked(tokens)?;
+        *current = current.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Stores refreshed tokens of the identity read under `generation`.
+    /// Refused after a sign-out or a new sign-in.
+    pub fn save_refreshed(
+        &self,
+        generation: u64,
+        tokens: &StoredTokens,
+    ) -> Result<(), AuthError> {
+        let current = self.lock();
+        if *current != generation {
+            return Err(AuthError::NotSignedIn);
+        }
+        self.write_locked(tokens)
     }
 
     /// `Ok(None)` when nobody is signed in (or the entry is unreadable).
     pub fn load(&self) -> Result<Option<StoredTokens>, AuthError> {
-        let stored = self
-            .store
-            .get(&self.entry)
-            .map_err(|error| AuthError::Store(error.to_string()))?;
-        Ok(stored.and_then(|text| StoredTokens::from_json(&text)))
+        let _guard = self.lock();
+        self.load_locked()
+    }
+
+    /// The stored tokens with the generation they were read under.
+    pub fn snapshot(&self) -> Result<Option<(u64, StoredTokens)>, AuthError> {
+        let guard = self.lock();
+        Ok(self.load_locked()?.map(|tokens| (*guard, tokens)))
     }
 
     /// Sign-out: removes the entry.
     pub fn clear(&self) -> Result<(), AuthError> {
-        self.store
-            .delete(&self.entry)
-            .map_err(|error| AuthError::Store(error.to_string()))
+        let mut generation = self.lock();
+        *generation = generation.wrapping_add(1);
+        self.clear_locked()
     }
+}
+
+/// `(count, first chunk)` of a chunked first entry.
+fn parse_chunk_header(text: &str) -> Option<(usize, &str)> {
+    let rest = text.strip_prefix(CHUNK_HEADER)?;
+    let (count, head) = rest.split_once(':')?;
+    let count: usize = count.parse().ok()?;
+    (1..=MAX_CHUNKS).contains(&count).then_some((count, head))
 }
 
 fn http_error(reason: String) -> AuthError {
@@ -784,13 +962,24 @@ pub fn valid_access_token(
     client_id: &str,
     now: u64,
 ) -> Result<String, AuthError> {
-    let tokens = vault.load()?.ok_or(AuthError::NotSignedIn)?;
+    let (generation, tokens) = vault.snapshot()?.ok_or(AuthError::NotSignedIn)?;
+    // Tokens of another client ID are neither used nor sent for a refresh.
+    if tokens.client_id != client_id {
+        return Err(AuthError::ClientIdChanged);
+    }
     if tokens.is_fresh_at(now) {
         return Ok(tokens.access_token);
     }
     let grant = refresh_tokens(http, client_id, &tokens.refresh_token)?;
-    let refreshed = tokens_from_grant(grant, now, Some(&tokens.refresh_token), tokens.account)?;
-    vault.save(&refreshed)?;
+    let refreshed = tokens_from_grant(
+        grant,
+        now,
+        Some(&tokens.refresh_token),
+        tokens.account,
+        client_id,
+    )?;
+    // Refused when the user signed out (or in again) while the refresh ran.
+    vault.save_refreshed(generation, &refreshed)?;
     Ok(refreshed.access_token)
 }
 
@@ -817,8 +1006,8 @@ impl SignInAttempt {
         }
         let listener =
             LoopbackListener::bind().map_err(|error| AuthError::Loopback(error.to_string()))?;
-        let verifier = generate_verifier();
-        let state = base64url_encode(&random_bytes(16));
+        let verifier = generate_verifier()?;
+        let state = base64url_encode(&random_bytes(16)?);
         let redirect_uri = listener.redirect_uri();
         let authorize_url = authorize_url(
             client_id,
@@ -855,6 +1044,9 @@ impl SignInAttempt {
         vault: &TokenVault,
         timeout: Duration,
     ) -> Result<StoredTokens, AuthError> {
+        // A sign-out (or another sign-in) during the wait changes the
+        // generation, and this attempt then stores nothing.
+        let generation = vault.generation();
         let code = self
             .listener
             .wait_for_code(&self.state, timeout, &self.cancel)?;
@@ -869,11 +1061,14 @@ impl SignInAttempt {
             &self.verifier,
         )?;
         let account = fetch_account_name(http, &grant.access_token).unwrap_or_default();
-        let tokens = tokens_from_grant(grant, unix_now(), None, account)?;
-        if self.cancel.load(Ordering::SeqCst) {
-            return Err(AuthError::Cancelled);
-        }
-        vault.save(&tokens)?;
+        let tokens = tokens_from_grant(grant, unix_now(), None, account, &self.client_id)?;
+        // The cancel flag is read under the vault lock, so a cancellation or
+        // sign-out cannot slip in between the check and the write.
+        vault.save_sign_in(
+            generation,
+            &|| !self.cancel.load(Ordering::SeqCst),
+            &tokens,
+        )?;
         Ok(tokens)
     }
 }
@@ -926,8 +1121,8 @@ mod tests {
 
     #[test]
     fn verifiers_are_long_enough_and_differ() {
-        let first = generate_verifier();
-        let second = generate_verifier();
+        let first = generate_verifier().unwrap();
+        let second = generate_verifier().unwrap();
         assert_eq!(first.len(), 43);
         assert_ne!(first, second);
         assert!(
@@ -1011,7 +1206,7 @@ mod tests {
     fn the_loopback_listener_takes_the_redirect_once() {
         let listener = LoopbackListener::bind().expect("bind");
         let uri = listener.redirect_uri();
-        assert!(uri.starts_with("http://127.0.0.1:"));
+        assert!(uri.starts_with("http://localhost:"));
         let port: u16 = uri.rsplit(':').next().unwrap().parse().unwrap();
         let client = std::thread::spawn(move || {
             for target in ["/favicon.ico", "/?code=the-code&state=ST"] {
@@ -1091,11 +1286,13 @@ mod tests {
             refresh_token: None,
             expires_in: 100,
         };
-        let tokens = tokens_from_grant(grant.clone(), 1000, Some("OLD"), "A".into()).unwrap();
+        let tokens =
+            tokens_from_grant(grant.clone(), 1000, Some("OLD"), "A".into(), "cid").unwrap();
         assert_eq!(tokens.refresh_token, "OLD");
         assert_eq!(tokens.expires_at, 1100);
+        assert_eq!(tokens.client_id, "cid");
         assert_eq!(
-            tokens_from_grant(grant, 1000, None, String::new()),
+            tokens_from_grant(grant, 1000, None, String::new(), "cid"),
             Err(AuthError::BadResponse)
         );
     }
@@ -1109,6 +1306,7 @@ mod tests {
             refresh_token: "RT".into(),
             expires_at: 12345,
             account: "山田 太郎".into(),
+            client_id: "cid".into(),
         };
         vault.save(&tokens).unwrap();
         assert_eq!(vault.load().unwrap(), Some(tokens));
@@ -1119,6 +1317,102 @@ mod tests {
     }
 
     #[test]
+    fn a_document_over_the_per_value_limit_is_stored_in_chunks() {
+        let store = Arc::new(FakeCredentialStore::new());
+        let vault = TokenVault::new(store.clone());
+        let long = StoredTokens {
+            access_token: "a".repeat(3000),
+            refresh_token: "r".repeat(2000),
+            expires_at: 9,
+            account: "山田 太郎".repeat(100),
+            client_id: "cid".into(),
+        };
+        vault.save(&long).unwrap();
+        let first = store.get(&CredentialRef::from_persisted(TOKEN_ENTRY)).unwrap().unwrap();
+        assert!(first.chars().count() < 1280);
+        assert_eq!(vault.load().unwrap(), Some(long));
+
+        // A shorter document leaves no stale chunk behind and signing out
+        // removes every entry.
+        let short = StoredTokens {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            expires_at: 1,
+            account: String::new(),
+            client_id: "cid".into(),
+        };
+        vault.save(&short).unwrap();
+        assert_eq!(vault.load().unwrap(), Some(short));
+        assert_eq!(
+            store
+                .get(&CredentialRef::from_persisted(format!("{TOKEN_ENTRY}-1")))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_sign_out_during_a_refresh_or_sign_in_is_not_undone() {
+        let vault = TokenVault::new(Arc::new(FakeCredentialStore::new()));
+        let tokens = StoredTokens {
+            access_token: "AT".into(),
+            refresh_token: "RT".into(),
+            expires_at: 1,
+            account: String::new(),
+            client_id: "cid".into(),
+        };
+        vault.save(&tokens).unwrap();
+        let (generation, _) = vault.snapshot().unwrap().unwrap();
+        vault.clear().unwrap();
+        assert_eq!(
+            vault.save_refreshed(generation, &tokens),
+            Err(AuthError::NotSignedIn)
+        );
+        assert_eq!(vault.load().unwrap(), None);
+
+        let started = vault.generation();
+        vault.clear().unwrap();
+        assert_eq!(
+            vault.save_sign_in(started, &|| true, &tokens),
+            Err(AuthError::Cancelled)
+        );
+        let started = vault.generation();
+        assert_eq!(
+            vault.save_sign_in(started, &|| false, &tokens),
+            Err(AuthError::Cancelled)
+        );
+        assert_eq!(vault.load().unwrap(), None);
+        vault.save_sign_in(started, &|| true, &tokens).unwrap();
+        assert!(vault.load().unwrap().is_some());
+    }
+
+    #[test]
+    fn tokens_of_another_client_id_are_not_used_or_refreshed() {
+        let vault = TokenVault::new(Arc::new(FakeCredentialStore::new()));
+        vault
+            .save(&StoredTokens {
+                access_token: "AT".into(),
+                refresh_token: "RT".into(),
+                expires_at: 1_000_000,
+                account: String::new(),
+                client_id: "old".into(),
+            })
+            .unwrap();
+        let http = FakeHttp::default();
+        assert_eq!(
+            valid_access_token(&http, &vault, "new", 10),
+            Err(AuthError::ClientIdChanged)
+        );
+        assert!(http.posts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn path_decoding_keeps_a_literal_plus() {
+        assert_eq!(percent_decode_path("Work+Notes%20a"), "Work+Notes a");
+        assert_eq!(percent_decode("Work+Notes%20a"), "Work Notes a");
+    }
+
+    #[test]
     fn an_unavailable_store_is_an_explicit_error() {
         let vault = TokenVault::new(Arc::new(UnavailableCredentialStore));
         let tokens = StoredTokens {
@@ -1126,6 +1420,7 @@ mod tests {
             refresh_token: "RT".into(),
             expires_at: 1,
             account: String::new(),
+            client_id: String::new(),
         };
         let error = vault.save(&tokens).unwrap_err();
         assert!(matches!(error, AuthError::Store(_)));
@@ -1139,6 +1434,7 @@ mod tests {
             refresh_token: "SECRET-RT".into(),
             expires_at: 1,
             account: "a".into(),
+            client_id: "c".into(),
         };
         assert!(!format!("{tokens:?}").contains("SECRET"));
         let grant = TokenGrant {
@@ -1221,6 +1517,7 @@ mod tests {
                 refresh_token: "OLD-RT".into(),
                 expires_at: 1_000,
                 account: "A".into(),
+                client_id: "cid".into(),
             })
             .unwrap();
         let http = FakeHttp {
@@ -1284,7 +1581,7 @@ mod tests {
             .expect("state")
             .to_owned();
         let port: u16 = url
-            .split("127.0.0.1%3A")
+            .split("localhost%3A")
             .nth(1)
             .and_then(|rest| rest.split('&').next())
             .and_then(|port| port.parse().ok())

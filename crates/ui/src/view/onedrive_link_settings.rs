@@ -48,6 +48,10 @@ pub(super) struct OneDriveAuthState {
     /// The direct URL whose share link is issued once the sign-in that the
     /// "共有リンクをコピー" menu item started succeeds.
     share_after_sign_in: Option<String>,
+    /// The share issue whose result may still be applied; an older one that
+    /// finishes late must not overwrite the clipboard or the status.
+    current_share: Option<u64>,
+    next_share: u64,
 }
 
 impl EditorView {
@@ -401,6 +405,9 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let scope = ShareScope::parse(&self.settings.onedrive_link_scope);
+        let share_id = self.onedrive_auth.next_share;
+        self.onedrive_auth.next_share = share_id.wrapping_add(1);
+        self.onedrive_auth.current_share = Some(share_id);
         self.status = Some("共有リンクを発行しています…".to_owned());
         cx.notify();
         cx.spawn(async move |view, cx| {
@@ -417,16 +424,24 @@ impl EditorView {
                     )
                 })
                 .await;
-            let _ = view.update(cx, |view, cx| view.finish_onedrive_share(result, cx));
+            let _ = view.update(cx, |view, cx| {
+                view.finish_onedrive_share(share_id, result, cx)
+            });
         })
         .detach();
     }
 
     fn finish_onedrive_share(
         &mut self,
+        share_id: u64,
         result: Result<String, crate::onedrive_share::ShareError>,
         cx: &mut Context<Self>,
     ) {
+        // A newer request replaced this one: its result is stale.
+        if self.onedrive_auth.current_share != Some(share_id) {
+            return;
+        }
+        self.onedrive_auth.current_share = None;
         match result {
             Ok(link) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
@@ -830,6 +845,7 @@ mod tests {
                 refresh_token: "RT".to_owned(),
                 expires_at: 1,
                 account: "山田 太郎".to_owned(),
+                client_id: "cid".to_owned(),
             })
             .unwrap();
         view.update_in(cx, |view, window, cx| {
@@ -856,6 +872,7 @@ mod tests {
                 refresh_token: "RT".to_owned(),
                 expires_at: 1,
                 account: "A".to_owned(),
+                client_id: "cid".to_owned(),
             };
             view.finish_onedrive_sign_in(1, Ok(tokens.clone()), cx);
             assert!(view.onedrive_auth.pending.is_some());
@@ -881,7 +898,12 @@ mod tests {
     ) {
         let (view, cx) = isolated_view(StateStores::memory(), cx);
         view.update(cx, |view, cx| {
-            view.finish_onedrive_share(Err(crate::onedrive_share::ShareError::BadResponse), cx);
+            view.onedrive_auth.current_share = Some(1);
+            view.finish_onedrive_share(
+                1,
+                Err(crate::onedrive_share::ShareError::BadResponse),
+                cx,
+            );
             assert!(
                 view.status
                     .as_deref()
@@ -890,8 +912,18 @@ mod tests {
         });
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
         view.update(cx, |view, cx| {
-            view.finish_onedrive_share(Ok("https://1drv.ms/t/s!abc".to_owned()), cx);
+            view.onedrive_auth.current_share = Some(3);
+            view.finish_onedrive_share(3, Ok("https://1drv.ms/t/s!abc".to_owned()), cx);
             assert_eq!(view.status.as_deref(), Some("共有リンクをコピーしました"));
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("https://1drv.ms/t/s!abc".to_owned())
+        );
+        // A stale completion (an older request) changes nothing.
+        view.update(cx, |view, cx| {
+            view.onedrive_auth.current_share = Some(5);
+            view.finish_onedrive_share(4, Ok("https://1drv.ms/t/s!old".to_owned()), cx);
         });
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
