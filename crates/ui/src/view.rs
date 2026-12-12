@@ -25242,6 +25242,79 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Writes `outside` over `path` right before a checked save, the way
+    /// another application can between a read and the replace.
+    struct WritesBeforeCheckedSave {
+        path: PathBuf,
+        outside: &'static str,
+    }
+
+    impl hane_session::FileService for WritesBeforeCheckedSave {
+        fn load(&self, path: &Path) -> std::io::Result<hane_session::LoadedFile> {
+            OsFileService.load(path)
+        }
+        fn open_reader(&self, path: &Path) -> std::io::Result<hane_session::ReadFile> {
+            OsFileService.open_reader(path)
+        }
+        fn save(
+            &self,
+            path: &Path,
+            document: &hane_document::RopeBuffer,
+        ) -> std::io::Result<hane_session::SavedFile> {
+            OsFileService.save(path, document)
+        }
+        fn save_checked(
+            &self,
+            path: &Path,
+            document: &hane_document::RopeBuffer,
+            create_parent: bool,
+            check: &dyn Fn(&Path) -> Result<(), hane_session::SaveFailure>,
+        ) -> Result<hane_session::SavedFile, hane_session::SaveFailure> {
+            std::fs::write(&self.path, self.outside).unwrap();
+            OsFileService.save_checked(path, document, create_parent, check)
+        }
+        fn stamp(&self, path: &Path) -> Option<hane_session::FileStamp> {
+            OsFileService.stamp(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            OsFileService.rename(from, to)
+        }
+        fn rename_folder(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            OsFileService.rename_folder(from, to)
+        }
+        fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+            OsFileService.create_dir(path)
+        }
+    }
+
+    #[test]
+    fn moved_file_rewrite_does_not_overwrite_a_write_that_lands_before_the_replace() {
+        let root = std::env::temp_dir().join(format!(
+            "hane-moved-rewrite-race-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("A.md");
+        std::fs::write(&path, "![画像](images/hane-paste-1-0123abcd.png)\n").unwrap();
+        let plan = super::image_paste::rename_plan(vec![(
+            "hane-paste-1-0123abcd.png".to_owned(),
+            "hane-paste-2-89ab4567.png".to_owned(),
+        )]);
+
+        let files = WritesBeforeCheckedSave {
+            path: path.clone(),
+            outside: "外部アプリの更新\n",
+        };
+        let result =
+            super::inline_rename::rewrite_moved_file_on_disk(&files, &path, &*plan, None);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "外部アプリの更新\n");
+        assert_no_leftover_temporary_files(&root);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[gpui::test]
     fn sidebar_move_is_not_a_success_when_the_images_cannot_be_copied(
         cx: &mut gpui::TestAppContext,

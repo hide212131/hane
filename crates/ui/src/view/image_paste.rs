@@ -692,6 +692,11 @@ impl EditorView {
         if self.document_instance(ticket.id) != Some(ticket.instance) {
             return Err("文書が閉じられたか入れ替わりました");
         }
+        // A move plans which images to copy when it starts; an image
+        // published now would be missing from the destination once it lands.
+        if self.sidebar_move_pending {
+            return Err("ファイルを移動中です");
+        }
         if self.sessions.active_id() != ticket.id {
             return Err("別のタブに切り替わりました");
         }
@@ -2760,6 +2765,35 @@ mod tests {
         cx.run_until_parked();
         assert!(!to.join("note.md").exists());
         assert!(!to.join("images").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_started_paste_is_not_published_while_a_sidebar_move_is_pending(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = temp_root("paste-publish-move-pending");
+        let dir = root.join("a");
+        let (view, cx) = open_file_view(cx, &dir, "text\n");
+        view.update(cx, |view, _| {
+            let id = view.sessions.active_id();
+            let ticket = ImagePasteTicket {
+                id,
+                instance: view.document_instance(id).unwrap(),
+                revision: view.sessions.active().revision(),
+                selection: view.editor().selection(),
+                base: view.document_base_directory(id).unwrap(),
+                draft: None,
+                clipboard_generation: view.clipboard_generation,
+                job: view.image_paste.latest_job,
+            };
+            assert_eq!(view.image_paste_is_current(&ticket), Ok(()));
+            // The move planned its image copies before this paste finished.
+            view.sidebar_move_pending = true;
+            assert!(view.image_paste_is_current(&ticket).is_err());
+            view.sidebar_move_pending = false;
+            assert_eq!(view.image_paste_is_current(&ticket), Ok(()));
+        });
         std::fs::remove_dir_all(root).unwrap();
     }
 

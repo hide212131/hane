@@ -866,7 +866,23 @@ pub(super) fn rewrite_moved_file_on_disk(
     if rewritten == text {
         return Ok(None);
     }
+    // Replace only the exact version that was read: an outside write that
+    // lands between the check above and the replace is reported, not
+    // overwritten.
+    let expected = loaded.fingerprint;
     files
-        .save(path, &hane_document::RopeBuffer::from_text(&rewritten))
+        .save_checked(
+            path,
+            &hane_document::RopeBuffer::from_text(&rewritten),
+            false,
+            &|inspect| match files.load(inspect) {
+                Ok(current) if current.fingerprint.is_some() && current.fingerprint == expected => {
+                    Ok(())
+                }
+                Ok(_) => Err(hane_session::SaveFailure::ExternalChange),
+                Err(error) => Err(hane_session::SaveFailure::Io(error)),
+            },
+        )
         .map(Some)
+        .map_err(|failure| std::io::Error::other(failure.to_string()))
 }
