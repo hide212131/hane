@@ -313,6 +313,13 @@ pub(super) struct ImagePasteState {
     /// Dropped (and the copies removed unless something refers to them) when
     /// that exact write does not land.
     save_as_copies: std::collections::HashMap<SessionId, SaveAsCopies>,
+    /// Save As destinations whose generated-image copy is still running or
+    /// being prepared, before any write exists for them. A sidebar move must
+    /// not bring a not-yet-loaded file onto such a destination meanwhile.
+    /// Kept per copy job so a second Save As of the same document neither
+    /// replaces nor releases the first one's reservation.
+    save_as_reservations: std::collections::HashMap<u64, PathBuf>,
+    next_save_as_job: u64,
 }
 
 /// The images a running Save As created in the target directory.
@@ -325,7 +332,7 @@ struct SaveAsCopies {
 /// The rewrite that points the references of renamed images at their new
 /// names. It reads the text alone, so the same plan serves the saved text,
 /// the live document and every state of its edit history.
-fn rename_plan(renamed: Vec<(String, String)>) -> Arc<hane_editor::RewritePlan> {
+pub(super) fn rename_plan(renamed: Vec<(String, String)>) -> Arc<hane_editor::RewritePlan> {
     Arc::new(move |text: &str| {
         clip::generated_references(text)
             .into_iter()
@@ -404,6 +411,8 @@ struct PastedImage {
 
 /// A Save As that has to copy generated images first.
 struct SaveAsCopyTicket {
+    /// The copy job that holds this Save As's destination reservation.
+    job: u64,
     id: SessionId,
     instance: DocumentInstance,
     revision: Revision,
@@ -683,6 +692,11 @@ impl EditorView {
         if self.document_instance(ticket.id) != Some(ticket.instance) {
             return Err("文書が閉じられたか入れ替わりました");
         }
+        // A move plans which images to copy when it starts; an image
+        // published now would be missing from the destination once it lands.
+        if self.sidebar_move_pending {
+            return Err("ファイルを移動中です");
+        }
         if self.sessions.active_id() != ticket.id {
             return Err("別のタブに切り替わりました");
         }
@@ -896,13 +910,27 @@ impl EditorView {
         close_after_save: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some((ticket, names)) = self.plan_generated_image_copy(id, &path, close_after_save)
+        // A sidebar move in flight may be bringing files onto the destination;
+        // nothing is copied or written until it has finished.
+        if self.sidebar_move_pending {
+            self.status = Some(
+                "ファイルを移動中のため、名前を付けて保存できません。完了後にやり直してください"
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some((mut ticket, names)) = self.plan_generated_image_copy(id, &path, close_after_save)
         else {
             self.write_save_as(id, path, close_after_save, None, cx);
             return;
         };
+        let job = self.image_paste.next_save_as_job;
+        self.image_paste.next_save_as_job = job.wrapping_add(1);
+        ticket.job = job;
         let from = ticket.from.clone();
         let to = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.image_paste.save_as_reservations.insert(job, path);
         self.status = Some("画像をコピーしています…".to_owned());
         cx.spawn(async move |view, cx| {
             let result = cx
@@ -917,6 +945,15 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Whether a Save As still copying its generated images will write to
+    /// `folder` or somewhere under it.
+    pub(super) fn save_as_copy_reserved_under(&self, folder: &Path) -> bool {
+        self.image_paste
+            .save_as_reservations
+            .values()
+            .any(|path| path.starts_with(folder))
+    }
+
     fn plan_generated_image_copy(
         &self,
         id: SessionId,
@@ -929,6 +966,26 @@ impl EditorView {
         if path.parent()? == from {
             return None;
         }
+        let names = self.generated_image_names(id)?;
+        Some((
+            SaveAsCopyTicket {
+                job: 0,
+                id,
+                instance,
+                revision: session.revision(),
+                path: path.to_path_buf(),
+                close_after_save,
+                from,
+            },
+            names,
+        ))
+    }
+
+    /// The managed generated images the document of `id` refers to: in the
+    /// body, in every Undo / Redo state and in an open composition's original
+    /// text. `None` when there are none.
+    pub(super) fn generated_image_names(&self, id: SessionId) -> Option<Vec<String>> {
+        let session = self.sessions.get(id)?;
         let text = session.editor().document().full_text();
         // References only Undo or Redo would bring back need their image in
         // the target directory just as much as the ones in the body now.
@@ -957,17 +1014,7 @@ impl EditorView {
         if names.is_empty() {
             return None;
         }
-        Some((
-            SaveAsCopyTicket {
-                id,
-                instance,
-                revision: session.revision(),
-                path: path.to_path_buf(),
-                close_after_save,
-                from,
-            },
-            names,
-        ))
+        Some(names)
     }
 
     /// Starts the Save As write. With a `rewrite`, that one write saves the
@@ -1107,6 +1154,7 @@ impl EditorView {
         let copied = match result {
             Ok(copied) => copied,
             Err(error) => {
+                self.image_paste.save_as_reservations.remove(&ticket.job);
                 // Nothing was saved and nothing the copy created is left; the
                 // text, the images and the unsaved state are as they were.
                 if same_instance {
@@ -1119,6 +1167,7 @@ impl EditorView {
             }
         };
         if !current {
+            self.image_paste.save_as_reservations.remove(&ticket.job);
             self.abandon_save_as_copy(
                 &ticket,
                 &copied,
@@ -1199,6 +1248,9 @@ impl EditorView {
         rewrite: Option<(Arc<hane_editor::RewritePlan>, Option<hane_editor::PreparedRewrite>)>,
         cx: &mut Context<Self>,
     ) {
+        // The write below (or the abandonment) takes over from here: a
+        // started write is covered by the session's own in-flight target.
+        self.image_paste.save_as_reservations.remove(&ticket.job);
         let same_instance = self.document_instance(ticket.id) == Some(ticket.instance);
         let current = same_instance
             && self
@@ -2691,6 +2743,112 @@ mod tests {
         cx.run_until_parked();
         assert!(!to.join("note.md").exists());
         assert_eq!(std::fs::read(to.join("images").join(NAME_ONE)).unwrap(), b"png");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn save_as_is_refused_while_a_sidebar_move_is_pending(cx: &mut gpui::TestAppContext) {
+        let root = temp_root("save-as-move-pending");
+        let (from, to) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(from.join("images")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("images").join(NAME_ONE), b"png").unwrap();
+        let (view, cx) = open_file_view(cx, &from, &format!("![画像](images/{NAME_ONE})\n"));
+        view.update(cx, |view, cx| {
+            let id = view.sessions.active_id();
+            view.sidebar_move_pending = true;
+            view.save_as_to(id, to.join("note.md"), false, cx);
+            assert!(view.image_paste.save_as_reservations.is_empty());
+            assert!(status_text_mentions_move(view.status.as_deref()));
+            view.sidebar_move_pending = false;
+        });
+        cx.run_until_parked();
+        assert!(!to.join("note.md").exists());
+        assert!(!to.join("images").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_started_paste_is_not_published_while_a_sidebar_move_is_pending(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = temp_root("paste-publish-move-pending");
+        let dir = root.join("a");
+        let (view, cx) = open_file_view(cx, &dir, "text\n");
+        view.update(cx, |view, _| {
+            let id = view.sessions.active_id();
+            let ticket = ImagePasteTicket {
+                id,
+                instance: view.document_instance(id).unwrap(),
+                revision: view.sessions.active().revision(),
+                selection: view.editor().selection(),
+                base: view.document_base_directory(id).unwrap(),
+                draft: None,
+                clipboard_generation: view.clipboard_generation,
+                job: view.image_paste.latest_job,
+            };
+            assert_eq!(view.image_paste_is_current(&ticket), Ok(()));
+            // The move planned its image copies before this paste finished.
+            view.sidebar_move_pending = true;
+            assert!(view.image_paste_is_current(&ticket).is_err());
+            view.sidebar_move_pending = false;
+            assert_eq!(view.image_paste_is_current(&ticket), Ok(()));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn folder_move_is_deferred_while_a_save_as_copy_reserves_a_path_under_the_source(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let root = temp_root("move-source-save-as-reserved");
+        let (from, dest) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let (view, cx) = open_file_view(cx, &root, "text\n");
+        view.update(cx, |view, cx| {
+            use hane_session::WorkFolderScanner;
+            view.work_folder = Some(hane_session::OsWorkFolderScanner.scan(&root).unwrap());
+            view.image_paste
+                .save_as_reservations
+                .insert(99, from.join("note.md"));
+            let item = super::sidebar::SidebarDragItem::folder_for_test(from.clone());
+            view.drop_sidebar_item(&item, dest.clone(), cx);
+            assert!(!view.sidebar_move_pending);
+            assert_eq!(
+                view.status.as_deref(),
+                Some("Move deferred while another operation is in progress")
+            );
+            view.image_paste.save_as_reservations.clear();
+        });
+        assert!(from.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn status_text_mentions_move(status: Option<&str>) -> bool {
+        status.is_some_and(|status| status.contains("移動中"))
+    }
+
+    #[gpui::test]
+    fn each_save_as_copy_keeps_its_own_reservation(cx: &mut gpui::TestAppContext) {
+        let root = temp_root("save-as-per-job-reservation");
+        let (from, first, second) = (root.join("a"), root.join("b"), root.join("c"));
+        std::fs::create_dir_all(from.join("images")).unwrap();
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(from.join("images").join(NAME_ONE), b"png").unwrap();
+        let (view, cx) = open_file_view(cx, &from, &format!("![画像](images/{NAME_ONE})\n"));
+        view.update(cx, |view, cx| {
+            let id = view.sessions.active_id();
+            view.save_as_to(id, first.join("note.md"), false, cx);
+            view.save_as_to(id, second.join("note.md"), false, cx);
+            assert!(view.save_as_copy_reserved_under(&first));
+            assert!(view.save_as_copy_reserved_under(&second));
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, _| {
+            assert!(view.image_paste.save_as_reservations.is_empty());
+        });
         std::fs::remove_dir_all(root).unwrap();
     }
 

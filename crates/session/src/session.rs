@@ -702,6 +702,29 @@ impl DocumentSession {
         followed
     }
 
+    /// Follows a rewrite that another writer (a move pointing the file at its
+    /// copied images) has already put on disk, without saving anything: the
+    /// recorded stamp and baseline move to the rewritten bytes, and the live
+    /// document (history included) is rewritten the same way. Unsaved edits
+    /// stay unsaved; a document that was clean stays clean once the rewrite has
+    /// been applied to it.
+    pub fn follow_disk_rewrite(
+        &mut self,
+        plan: Arc<RewritePlan>,
+        stamp: Option<FileStamp>,
+        fingerprint: Option<ContentFingerprint>,
+    ) {
+        let was_dirty = self.is_dirty();
+        if let Some(identity) = self.file.identity().cloned() {
+            self.file.set_identity(identity, stamp);
+            self.file.set_baseline(fingerprint);
+        }
+        self.editor.defer_rewrite(plan);
+        if !was_dirty && !self.editor.is_composing() {
+            self.saved_revision = self.revision();
+        }
+    }
+
     /// Drops an armed rewrite that no write took. `true` means it was unused.
     pub fn disarm_save_rewrite(&mut self) -> bool {
         self.armed_rewrite.take().is_some()
