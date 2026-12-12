@@ -3093,17 +3093,51 @@ mod tests {
         let mut idle = AppUpdateSnapshot::idle("0.26.0");
         idle.diagnostics_available = true;
         let controller = FakeController::with_diagnostics(idle, "diagnostics-fixture\nstage=check");
-        let (view, cx) = cx.add_window_view(|_, cx| EditorView::new("body\n", "Untitled", cx));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            EditorView::from_sessions(
+                SessionSet::with_untitled("body\n", "Untitled"),
+                Arc::new(OsFileService),
+                StateStores::memory(),
+                cx,
+            )
+        });
         let attached: Arc<dyn AppUpdateController> = controller.clone();
         view.update(cx, |view, _| view.attach_app_update(Some(attached)));
         open_general_settings(&view, cx);
         let calls_before = controller.calls();
-        cx.simulate_resize(gpui::size(gpui::px(960.0), gpui::px(1600.0)));
+        let window_size = gpui::size(gpui::px(960.0), gpui::px(1600.0));
+        cx.simulate_resize(window_size);
+        cx.run_until_parked();
+
+        // The button can sit below the fold of the settings content's
+        // `overflow_y_scroll` viewport, where a click never reaches it. Wheel
+        // over the settings content at the window's center (always inside the
+        // viewport, unlike the off-screen card) to scroll it into view,
+        // clamped at the bottom of the content.
+        assert!(
+            cx.debug_bounds("settings-app-update-card").is_some(),
+            "the update card is rendered"
+        );
+        let viewport_point = gpui::point(window_size.width / 2.0, window_size.height / 2.0);
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: viewport_point,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-4000.0))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
         cx.run_until_parked();
 
         let button = cx
             .debug_bounds("settings-app-update-diagnostics")
             .expect("the diagnostics button is rendered when records exist");
+        // A button's click handler needs the pointer to hover it; a press
+        // without a preceding move is hit-tested against a stale position.
+        cx.simulate_mouse_move(
+            button.center(),
+            None::<gpui::MouseButton>,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
         cx.simulate_click(button.center(), gpui::Modifiers::none());
         cx.run_until_parked();
 

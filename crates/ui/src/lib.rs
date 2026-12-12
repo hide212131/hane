@@ -23,7 +23,9 @@ mod input_mode;
 mod instrument;
 mod line;
 mod mermaid;
+pub mod onedrive_graph;
 mod onedrive_link;
+mod onedrive_share;
 mod paper_texture;
 mod proxy_secret;
 mod ranges;
@@ -38,6 +40,7 @@ pub use actions::register_key_bindings;
 pub use icons::{AppAssets, WorkFolderIcons};
 #[cfg(feature = "instrument")]
 pub use instrument::InstrumentationConfig;
+pub use onedrive_graph::{GraphHttp, GraphHttpReply};
 pub use proxy_secret::{OsProxyCredentialStore, ProxySecretWriter, SecretStoreError};
 pub use view::run_link_call;
 pub use view::{

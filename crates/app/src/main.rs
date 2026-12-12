@@ -30,6 +30,7 @@ mod finder_service;
 
 mod app_update;
 mod auto_update;
+mod graph_http;
 mod https_transport;
 mod limited_start;
 mod network_state;
@@ -934,6 +935,8 @@ pub(crate) fn open_editor(cx: &mut App, launch: EditorLaunch) {
         ai: Arc::clone(&ai_owner),
         state: network_state(),
     });
+    let graph_http: Arc<dyn hane_ui::GraphHttp> =
+        graph_http::GraphHttpAdapter::new(Arc::new(network_context));
     let ai_lifecycle: Arc<dyn AiLifecycle> = ai_owner;
     let auto_update_service = update_service.clone();
     let update_controller: Option<Arc<dyn AppUpdateController>> = update_service.map(|service| {
@@ -974,6 +977,13 @@ pub(crate) fn open_editor(cx: &mut App, launch: EditorLaunch) {
                     view.attach_app_update(update_controller.clone());
                     view.start_app_update_observer(cx);
                     view.attach_network_applier(Some(network_applier.clone()));
+                    // The validation build shares no credential service with
+                    // the standard Hane, so it carries no Graph sign-in.
+                    view.attach_graph_http(if cfg!(feature = "validation-feed") {
+                        None
+                    } else {
+                        Some(graph_http.clone())
+                    });
                     #[cfg(target_os = "macos")]
                     view.attach_external_open_inbox(Some(finder_requests.clone()));
                     #[cfg(target_os = "windows")]

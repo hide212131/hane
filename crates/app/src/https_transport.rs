@@ -37,10 +37,12 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 pub(crate) mod validation_feed;
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Interim (1xx) answers skipped before the final response head.
+const MAX_RESPONSE_INTERIM_RESPONSES: usize = 8;
 const MAX_LINE_BYTES: usize = 1024;
 const HTTPS_PORT: u16 = 443;
 /// Interim (1xx) answers tolerated before the final CONNECT answer.
-const MAX_INTERIM_RESPONSES: usize = 4;
+const MAX_CONNECT_INTERIM_RESPONSES: usize = 4;
 
 /// Resolves `(host, port)` to socket addresses. Production uses the system
 /// resolver; tests substitute a fixed table.
@@ -93,7 +95,7 @@ struct SharedParts {
 /// request instead of at startup, so launching the app does no update work.
 pub struct LazyHttpsTransport {
     network: NetworkProvider,
-    shared: Arc<std::sync::OnceLock<Result<SharedParts, String>>>,
+    shared: Arc<std::sync::OnceLock<SharedParts>>,
 }
 
 /// Yields the network snapshot to use right now. A request made through the
@@ -120,23 +122,40 @@ impl Transport for LazyHttpsTransport {
     }
 
     fn get(&self, request: &Request) -> Result<Response, TransportError> {
-        let parts = self.shared.get_or_init(|| {
-            native_tls_config().map(|config| SharedParts {
-                config,
-                dns_in_flight: Arc::new(AtomicBool::new(false)),
-            })
-        });
-        match parts {
-            Ok(parts) => HttpsTransport {
-                config: Arc::clone(&parts.config),
-                dns_in_flight: Arc::clone(&parts.dns_in_flight),
-                network: (self.network)(),
-                lookup: Arc::new(system_lookup),
-                direct_port: HTTPS_PORT,
-            }
-            .get(request),
-            Err(detail) => Err(failure(TransportFailure::Tls, detail.clone())),
+        self.send(request, "GET", "", None)
+    }
+}
+
+impl LazyHttpsTransport {
+    /// Same route, trust store and deadlines as `get`, for another method
+    /// with extra header lines and a body (see [`HttpsTransport::send`]).
+    pub(crate) fn send(
+        &self,
+        request: &Request,
+        method: &str,
+        extra_head: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Response, TransportError> {
+        // Only a successful configuration is cached, so a failed trust-store
+        // read is retried by the next request.
+        let parts = match self.shared.get() {
+            Some(parts) => parts,
+            None => match native_tls_config() {
+                Ok(config) => self.shared.get_or_init(|| SharedParts {
+                    config,
+                    dns_in_flight: Arc::new(AtomicBool::new(false)),
+                }),
+                Err(detail) => return Err(failure(TransportFailure::Tls, detail)),
+            },
+        };
+        HttpsTransport {
+            config: Arc::clone(&parts.config),
+            dns_in_flight: Arc::clone(&parts.dns_in_flight),
+            network: (self.network)(),
+            lookup: Arc::new(system_lookup),
+            direct_port: HTTPS_PORT,
         }
+        .send(request, method, extra_head, body)
     }
 }
 
@@ -324,7 +343,7 @@ fn read_connect_answer<S: Read>(stream: &mut S) -> Result<(), TransportError> {
             101 => return Err(connect_malformed("protocol switch")),
             100..=199 => {
                 interim += 1;
-                if interim > MAX_INTERIM_RESPONSES {
+                if interim > MAX_CONNECT_INTERIM_RESPONSES {
                     return Err(connect_malformed("too many interim answers"));
                 }
                 read_connect_headers(stream, &mut used)?;
@@ -859,6 +878,22 @@ impl HttpsTransport {
 
 impl Transport for HttpsTransport {
     fn get(&self, request: &Request) -> Result<Response, TransportError> {
+        self.send(request, "GET", "", None)
+    }
+}
+
+impl HttpsTransport {
+    /// One request with the given method. `extra_head` is a block of complete
+    /// `Name: value\r\n` lines (the caller keeps control characters out of it)
+    /// and `body` is sent with a `Content-Length`. A plain GET passes both
+    /// empty, which is exactly what [`Transport::get`] sends.
+    pub(crate) fn send(
+        &self,
+        request: &Request,
+        method: &str,
+        extra_head: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Response, TransportError> {
         let started = Instant::now();
         let deadline = Duration::from_millis(request.deadline_ms);
         let (host, path) = split_https_url(&request.url)?;
@@ -921,38 +956,62 @@ impl Transport for HttpsTransport {
         };
 
         let mut head_text = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: {}\r\n",
             request.user_agent, request.accept
         );
         if let Some(version) = request.api_version {
             head_text.push_str(&format!("X-GitHub-Api-Version: {version}\r\n"));
         }
+        head_text.push_str(extra_head);
+        if let Some(body) = body {
+            head_text.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
         head_text.push_str("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
         tls.inner
             .write_all(head_text.as_bytes())
+            .and_then(|()| match body {
+                Some(body) => tls.inner.write_all(body),
+                None => Ok(()),
+            })
             .and_then(|()| tls.inner.flush())
             .map_err(|error| map_io(&error))?;
 
-        let mut raw = Vec::new();
-        let mut byte = [0u8; 1];
-        loop {
-            let read = tls.read(&mut byte).map_err(|error| map_io(&error))?;
-            if read == 0 {
-                return Err(failure(
-                    TransportFailure::Disconnected,
-                    "connection closed before the response head ended",
-                ));
+        // Interim 1xx answers (100, 103 Early Hints, ...) are skipped, within
+        // the request's own deadline and a fixed count, up to the final head.
+        let mut interim = 0usize;
+        let head = loop {
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                let read = tls.read(&mut byte).map_err(|error| map_io(&error))?;
+                if read == 0 {
+                    return Err(failure(
+                        TransportFailure::Disconnected,
+                        "connection closed before the response head ended",
+                    ));
+                }
+                raw.push(byte[0]);
+                if raw.ends_with(b"\r\n\r\n") {
+                    raw.truncate(raw.len() - 4);
+                    break;
+                }
+                if raw.len() > MAX_HEAD_BYTES {
+                    return Err(failure(TransportFailure::Other, "response head is too large"));
+                }
             }
-            raw.push(byte[0]);
-            if raw.ends_with(b"\r\n\r\n") {
-                raw.truncate(raw.len() - 4);
-                break;
+            let head = parse_head(&raw)?;
+            if (100..200).contains(&head.status) && head.status != 101 {
+                interim += 1;
+                if interim > MAX_RESPONSE_INTERIM_RESPONSES {
+                    return Err(failure(
+                        TransportFailure::Other,
+                        "too many interim responses",
+                    ));
+                }
+                continue;
             }
-            if raw.len() > MAX_HEAD_BYTES {
-                return Err(failure(TransportFailure::Other, "response head is too large"));
-            }
-        }
-        let head = parse_head(&raw)?;
+            break head;
+        };
         let framing = if head.chunked {
             Framing::Chunked {
                 chunk_remaining: 0,

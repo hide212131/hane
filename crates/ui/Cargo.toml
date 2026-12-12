@@ -17,6 +17,9 @@ validation-feed = []
 merman.workspace = true
 roxmltree = "=0.21.1"
 serde_json = "=1.0.154"
+# Cryptographic randomness for the OneDrive sign-in's PKCE verifier and state;
+# the version is the one the app and update crates already use.
+ring = "0.17"
 async-channel.workspace = true
 hane-document.workspace = true
 hane-link.workspace = true

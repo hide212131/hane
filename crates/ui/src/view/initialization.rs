@@ -285,6 +285,7 @@ impl EditorView {
             body_font_input: None,
             _body_font_input_subscription: None,
             onedrive_link_rows: Vec::new(),
+            onedrive_auth: Default::default(),
             raw_zoom: 1.0,
             wheel_zoom_animation: None,
             scroll_inertia: None,

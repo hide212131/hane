@@ -104,7 +104,7 @@ fn resolve_link_with(path: &str, mappings: &[LinkMapping], windows: bool) -> Opt
 }
 
 /// Percent-encodes everything except the RFC 3986 unreserved characters.
-fn percent_encode(segment: &str) -> String {
+pub(crate) fn percent_encode(segment: &str) -> String {
     let mut encoded = String::with_capacity(segment.len());
     for byte in segment.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
