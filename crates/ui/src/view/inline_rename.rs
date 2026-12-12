@@ -599,6 +599,11 @@ impl EditorView {
                         // whether or not the file is open. An open document
                         // keeps its unsaved edits (nothing is saved for it);
                         // the view follows the rewrite afterwards.
+                        // `from_disk` only says no generated-image list came
+                        // from the document; an open document may still have
+                        // had disk-only references renamed, and its baseline
+                        // has to follow the rewrite.
+                        let is_open = open_baseline.is_some();
                         let plan = rename_plan(renamed_images.clone());
                         match rewrite_moved_file_on_disk(
                             files.as_ref(),
@@ -613,7 +618,7 @@ impl EditorView {
                                 );
                             }
                         }
-                        if from_disk {
+                        if from_disk && !is_open {
                             renamed_images.clear();
                         }
                     }
