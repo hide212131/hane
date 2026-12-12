@@ -527,7 +527,9 @@ impl EditorView {
             .filter(|(from_base, to_base)| from_base != to_base)
             .map(|(from_base, to_base)| {
                 let open = self.sessions.session_for_path(&from);
-                let names = open.map(|id| self.generated_image_names(id).unwrap_or_default());
+                // `None` when the document is closed or its body and history
+                // hold no generated image; the disk text is read either way.
+                let names = open.and_then(|id| self.generated_image_names(id));
                 // What the open document last saw on disk; the file is only
                 // rewritten on disk while it still holds exactly that.
                 let open_baseline =
@@ -548,19 +550,17 @@ impl EditorView {
                     if let Some((from_base, to_base, names, baseline)) = image_copy {
                         from_disk = names.is_none();
                         open_baseline = baseline;
-                        let names = names.unwrap_or_else(|| {
-                            std::fs::read_to_string(&operation_from)
-                                .map(|text| {
-                                    let mut names: Vec<String> = Vec::new();
-                                    for reference in clip::generated_references(&text) {
-                                        if !names.contains(&reference.file_name) {
-                                            names.push(reference.file_name);
-                                        }
-                                    }
-                                    names
-                                })
-                                .unwrap_or_default()
-                        });
+                        // The text on disk can refer to images the buffer and
+                        // its history no longer reach (saved, then undone and
+                        // overwritten), so it is always collected as well.
+                        let mut names = names.unwrap_or_default();
+                        if let Ok(text) = std::fs::read_to_string(&operation_from) {
+                            for reference in clip::generated_references(&text) {
+                                if !names.contains(&reference.file_name) {
+                                    names.push(reference.file_name);
+                                }
+                            }
+                        }
                         match clip::copy_generated_images(
                             &from_base,
                             &to_base,

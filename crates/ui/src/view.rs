@@ -25088,6 +25088,38 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[gpui::test]
+    fn sidebar_move_copies_images_only_the_disk_text_refers_to(cx: &mut gpui::TestAppContext) {
+        let root = draft_test_root("sidebar-move-disk-only-images");
+        let (src, dest_dir) = (root.join("Src"), root.join("Dest"));
+        let note = src.join("A.md");
+        let name = "hane-paste-1-0123abcd.png";
+        std::fs::create_dir_all(src.join("images")).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(src.join("images").join(name), b"png-bytes").unwrap();
+        std::fs::write(&note, "plain\n").unwrap();
+        let (view, cx) = open_inline_rename_test_view(cx, &root);
+        view.update(cx, |view, cx| view.open_path(&note, cx));
+        cx.run_until_parked();
+        // The disk text refers to an image that neither the open buffer nor
+        // its history holds (saved, undone, then typed over).
+        let body = format!("![画像](images/{name})\n");
+        std::fs::write(&note, &body).unwrap();
+
+        view.update(cx, |view, cx| {
+            let item = sidebar::SidebarDragItem::file_for_test(note.clone());
+            view.drop_sidebar_item(&item, dest_dir.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert!(!note.exists());
+        assert_eq!(
+            std::fs::read(dest_dir.join("images").join(name)).unwrap(),
+            b"png-bytes"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A move whose copied image had to take another name, because the
     /// destination already holds a different image under the old one.
     fn setup_colliding_image_move(label: &str) -> (PathBuf, PathBuf, PathBuf, String) {
