@@ -681,6 +681,7 @@ impl EditorView {
             return Vec::new();
         }
         let active_path = self.sessions.active().path();
+        let today = local_today();
         let mut rows = vec![
             div()
                 .id("sidebar-pin-heading")
@@ -719,6 +720,16 @@ impl EditorView {
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map(|parent| parent.to_string_lossy().into_owned());
             let mut name = pin_display_name(entry);
+            // File pins split an embedded date off the name like tree rows do
+            // (display only); folder pins keep their name as is.
+            let date_badge = if entry.kind == PinKind::File {
+                split_file_name_for_badge(&name).map(|badge| {
+                    name = badge.remainder();
+                    badge.date
+                })
+            } else {
+                None
+            };
             if !present {
                 name.push_str("（見つかりません）");
             }
@@ -776,6 +787,16 @@ impl EditorView {
                                     .child(parent)
                             })),
                     )
+                    .children(date_badge.map(|date| {
+                        div()
+                            .debug_selector(|| "sidebar-pin-date".to_owned())
+                            .flex_none()
+                            .pl_1()
+                            .child(
+                                super::sidebar::date_badge_text_base(date, today, &self.theme)
+                                    .child(format_relative_date_label(date, today)),
+                            )
+                    }))
                     .child(self.pin_toggle_slot(
                         ("sidebar-pin-toggle", index),
                         Some(toggle_relative),
@@ -1093,6 +1114,87 @@ mod tests {
                 "the name and the parent path are clipped before the toggle at width {width}"
             );
         }
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pin_rows_split_the_date_off_the_name_and_right_align_it(cx: &mut gpui::TestAppContext) {
+        let root = pin_test_root("date-badge");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("2020-01-02_会議メモ.md"), "x").unwrap();
+        let stores = StateStores::memory();
+        let (view, cx) = open_pin_view(cx, &root, stores.clone());
+        view.update(cx, |view, cx| {
+            view.toggle_pin(PathBuf::from("2020-01-02_会議メモ.md"), PinKind::File, cx);
+        });
+        cx.run_until_parked();
+
+        let row = cx.debug_bounds("sidebar-pin-row").expect("the pin row");
+        let name = cx.debug_bounds("sidebar-pin-name").expect("the pin name");
+        let date = cx.debug_bounds("sidebar-pin-date").expect("the pin date");
+        let slot = cx.debug_bounds("sidebar-pin-toggle").expect("the toggle slot");
+        assert!(
+            name.right() <= date.left() + px(0.001)
+                && date.right() <= slot.left() + px(0.001)
+                && slot.right() <= row.right() + px(0.001),
+            "the date sits right of the name and left of the toggle slot"
+        );
+        assert!(
+            date.top() >= row.top() && date.bottom() <= row.bottom() + px(0.001),
+            "the date stays inside the row"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn pin_rows_without_a_date_and_folder_pins_show_no_date(cx: &mut gpui::TestAppContext) {
+        let root = pin_test_root("no-date-badge");
+        std::fs::create_dir_all(root.join("2020-01-02_folder")).unwrap();
+        std::fs::write(root.join("Alpha.md"), "x").unwrap();
+        let (view, cx) = open_pin_view(cx, &root, StateStores::memory());
+        for (path, kind) in [
+            ("Alpha.md", PinKind::File),
+            ("2020-01-02_folder", PinKind::Folder),
+        ] {
+            view.update(cx, |view, cx| view.toggle_pin(PathBuf::from(path), kind, cx));
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("sidebar-pin-row").is_some());
+        assert!(
+            cx.debug_bounds("sidebar-pin-date").is_none(),
+            "neither a dateless file pin nor a folder pin gets a date"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_missing_pin_still_splits_its_date(cx: &mut gpui::TestAppContext) {
+        let root = pin_test_root("missing-date-badge");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Alpha.md"), "x").unwrap();
+        let stores = StateStores::memory();
+        let (view, cx) = open_pin_view(cx, &root, stores.clone());
+        let root = view_root(&view, cx);
+        stores
+            .pins()
+            .update(
+                &root,
+                &[PinUpdate::Pin(PinnedEntry::new("2020-01-02.md", PinKind::File))],
+            )
+            .unwrap();
+        view.update(cx, |view, cx| view.begin_pin_load(cx));
+        cx.run_until_parked();
+
+        let row = cx.debug_bounds("sidebar-pin-row").expect("the pin row");
+        let name = cx.debug_bounds("sidebar-pin-name").expect("the pin name");
+        let date = cx.debug_bounds("sidebar-pin-date").expect("the pin date");
+        assert!(
+            name.right() <= date.left() + px(0.001) && date.right() <= row.right(),
+            "the date is split off even for a missing, date-only pin"
+        );
 
         std::fs::remove_dir_all(root).unwrap();
     }

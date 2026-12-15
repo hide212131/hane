@@ -2784,13 +2784,7 @@ fn date_badge_text(
     today: CalendarDate,
     theme: &Theme,
 ) -> gpui::Div {
-    div()
-        .flex_none()
-        .whitespace_nowrap()
-        .text_color(
-            rgb(theme.sidebar_foreground).opacity(date_badge_text_alpha(date, today)),
-        )
-        .text_size(px(10.0))
+    date_badge_text_base(date, today, theme)
         .debug_selector(move || format!("sidebar-file-date:{row_index}"))
         // Test-only paint probe: a descendant of the date that is not painted
         // while the date is `invisible()` (the date's own bounds stay
@@ -2800,6 +2794,22 @@ fn date_badge_text(
                 .debug_selector(move || format!("sidebar-file-date-paint:{row_index}"))
                 .child(format_relative_date_label(date, today)),
         )
+}
+
+/// The date text's shared look (size, colour, no wrapping) without content or
+/// any test selector, so the pin area renders the same badge as the tree rows.
+pub(super) fn date_badge_text_base(
+    date: CalendarDate,
+    today: CalendarDate,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .flex_none()
+        .whitespace_nowrap()
+        .text_color(
+            rgb(theme.sidebar_foreground).opacity(date_badge_text_alpha(date, today)),
+        )
+        .text_size(px(10.0))
 }
 
 /// A short label for an unnamed note in the sidebar: its first non-blank
